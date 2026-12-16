@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6efe6">
+  <meta name="description" content="PAWS Motion Studio：分步生成犬类 3D 模型、确认骨架、套用动作。">
+  <title>PAWS Motion Studio · Signature Work</title>
+  <link rel="stylesheet" href="/studio.css">
+  <script type="importmap">{"imports":{"three":"/vendor/three/build/three.module.js","three/addons/":"/vendor/three/examples/jsm/"}}</script>
+  <script type="module" src="/studio.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 15V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
+    <symbol id="bone" viewBox="0 0 24 24"><path d="M7.4 20.6a2.8 2.8 0 0 0 3.9-3.5l5.8-5.8a2.8 2.8 0 0 0 3.5-3.9 2.5 2.5 0 0 0-2.1-1.3 2.5 2.5 0 0 0-1.3-2.1 2.8 2.8 0 0 0-3.9 3.5l-5.8 5.8A2.8 2.8 0 0 0 4 17.2a2.5 2.5 0 0 0 2.1 1.3 2.5 2.5 0 0 0 1.3 2.1Z"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M8 5.8a1 1 0 0 1 1.5-.9l10 6.2a1 1 0 0 1 0 1.8l-10 6.2a1 1 0 0 1-1.5-.9Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="2.7" d="M9 6v12m6-12v12"/></symbol>
+    <symbol id="step-back" viewBox="0 0 24 24"><path d="M5 5v14M18 5 8 12l10 7Z"/></symbol>
+    <symbol id="step-forward" viewBox="0 0 24 24"><path d="M19 5v14M6 5l10 7-10 7Z"/></symbol>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="focus" viewBox="0 0 24 24"><path d="M3 9V4a1 1 0 0 1 1-1h5m6 0h5a1 1 0 0 1 1 1v5m0 6v5a1 1 0 0 1-1 1h-5m-6 0H4a1 1 0 0 1-1-1v-5"/><circle cx="12" cy="12" r="2.5"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="paw" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><ellipse cx="5.6" cy="10.4" rx="2.1" ry="2.6" transform="rotate(-18 5.6 10.4)"/><ellipse cx="9.6" cy="5.9" rx="2.15" ry="2.75" transform="rotate(-6 9.6 5.9)"/><ellipse cx="14.4" cy="5.9" rx="2.15" ry="2.75" transform="rotate(6 14.4 5.9)"/><ellipse cx="18.4" cy="10.4" rx="2.1" ry="2.6" transform="rotate(18 18.4 10.4)"/><path d="M12 11.3c-3.1 0-5.9 3.5-5.9 5.9 0 1.9 1.5 2.8 3.1 2.8 1.2 0 1.8-.55 2.8-.55s1.6.55 2.8.55c1.6 0 3.1-.9 3.1-2.8 0-2.4-2.8-5.9-5.9-5.9Z"/></g></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  </svg>
+  <header class="topbar">
+    <div class="top-inner">
+      <h1 class="brand"><span class="brand-mark" aria-hidden="true"><svg><use href="#paw"/></svg></span><span class="brand-text"><small>Signature Work</small><span><b>PAWS</b> Motion Studio</span></span></h1>
+      <div class="top-actions">
+        <button id="new-job" class="text-button" type="button" hidden>新建模型</button>
+        <button id="settings" class="api-button" type="button"><span id="api-dot" class="dot" aria-hidden="true"></span>API 设置</button>
+      </div>
+    </div>
+  </header>
+  <main class="page">
+    <nav class="workflow" aria-label="制作步骤">
+      <ol id="steps">
+        <li><button type="button" data-step="model" aria-current="step"><span class="step-num">1</span><span class="step-text"><b>生成模型</b><small>照片 → 带贴图 3D 模型</small></span></button></li>
+        <li><button type="button" data-step="rig" disabled><span class="step-num">2</span><span class="step-text"><b>绑骨</b><small>骨架与蒙皮</small></span></button></li>
+        <li><button type="button" data-step="animation" disabled><span class="step-num">3</span><span class="step-text"><b>套用动作</b><small>Beagle 动作库迁移</small></span></button></li>
+      </ol>
+    </nav>
+    <div class="workspace">
+      <aside class="inputs">
+        <section id="model-panel" aria-labelledby="model-title">
+          <p class="eyebrow">Step 01</p>
+          <h2 id="model-title">参考照片</h2>
+          <div id="photo-controls">
+            <div id="mode" class="segmented" aria-label="照片模式">
+              <button type="button" data-mode="single" aria-pressed="true">单张</button>
+              <button type="button" data-mode="multi" aria-pressed="false">多视图</button>
+            </div>
+            <div id="upload-zone" class="upload-zone">
+              <button class="file-hit" id="choose-file" type="button" aria-label="选择参考照片"></button>
+              <input id="file" type="file" accept="image/jpeg,image/png,.jpeg,.jpg,.png" hidden>
+              <div id="placeholder" class="upload-copy">
+                <svg><use href="#upload"/></svg>
+                <strong>选择照片或拖到这里</strong>
+                <span>JPG 或 PNG，最多 20 MB</span>
+              </div>
+              <img id="single-thumb" alt="上传的参考照片" hidden>
+              <button id="remove-file" class="icon-button remove-file" type="button" aria-label="移除照片" hidden><svg><use href="#x"/></svg></button>
+            </div>
+            <div id="multi-zone" class="multi-zone" hidden></div>
+            <p class="photo-tip">建议用全身站立照，让四条腿清楚可见。</p>
+            <button id="generate" class="primary" type="button" disabled>生成模型</button>
+            <input id="glb-file" type="file" accept=".glb" hidden>
+            <button id="import-glb" class="outline-button" type="button">导入已有 GLB</button>
+            <button id="demo" class="text-button example-button" type="button" disabled>载入示例模型</button>
+          </div>
+          <div id="model-review" hidden>
+            <p id="mesh-info" class="review-note" hidden></p>
+            <p class="step-copy">旋转模型，检查外形、四条腿和站姿。满意后确认，进入绑骨。</p>
+            <button id="approve-model" class="primary" type="button" hidden>确认模型</button>
+          </div>
+        </section>
+        <section id="rig-panel" aria-labelledby="rig-title" hidden>
+          <p class="eyebrow">Step 02</p>
+          <h2 id="rig-title">绑骨</h2>
+          <p id="rig-copy" class="step-copy"></p>
+          <button id="rig-start" class="primary" type="button" hidden>开始绑骨</button>
+          <div id="rig-versions" class="segmented" hidden>
+            <button type="button" id="draft" aria-pressed="false">插件初稿</button>
+            <button type="button" id="adjusted" aria-pressed="true">校正版</button>
+          </div>
+          <p id="review-summary" class="step-copy" role="status" hidden></p>
+          <p id="weights" class="job-message" hidden></p>
+          <div id="adjustments" hidden>
+            <button id="refine" class="outline-button" type="button">AI 自动校正蒙皮与骨架</button>
+            <p class="review-note">将骨架图、动作预览和局部权重数据发送至 168hours，按 API 用量计费。Blender 会自动调整权重并复测。</p>
+            <details id="joint-editor">
+              <summary>手动微调关节</summary>
+              <form id="joint-form">
+                <select id="joint" aria-label="选择关节"></select>
+                <p class="review-note">相对当前关节移动，单位为身高的百分比。负值指向相反方向。</p>
+                <div class="offsets">
+                  <label>向左 %<input type="number" id="dx" value="0" step="0.1" min="-6" max="6" required></label>
+                  <label>向后 %<input type="number" id="dy" value="0" step="0.1" min="-6" max="6" required></label>
+                  <label>向上 %<input type="number" id="dz" value="0" step="0.1" min="-6" max="6" required></label>
+                </div>
+                <button id="adjust" class="outline-button" type="submit">应用并重新蒙皮</button>
+              </form>
+            </details>
+          </div>
+          <button id="approve-rig" class="primary" type="button" hidden>确认骨架</button>
+        </section>
+        <section id="animation-panel" aria-labelledby="animation-title" hidden>
+          <p class="eyebrow">Step 03</p>
+          <h2 id="animation-title">套用动作</h2>
+          <p id="animation-copy" class="step-copy"></p>
+          <p id="print-tip" class="review-note" hidden>拖动时间轴暂停，用播放键两侧的按钮逐帧微调。点「3D 打印」可导出当前姿势的 STL 或 3MF。</p>
+          <button id="animation-start" class="primary" type="button" hidden>套用动作</button>
+        </section>
+        <div id="job-feedback" class="job-feedback" hidden>
+          <progress id="job-progress" max="100" aria-label="处理进度" hidden></progress>
+          <p id="job-message" class="job-message" role="status" hidden></p>
+          <button id="resume" class="outline-button" type="button" hidden>重试此步骤</button>
+        </div>
+      </aside>
+
+      <section class="preview" aria-labelledby="preview-title">
+        <header class="preview-heading">
+          <div class="section-heading"><h2 id="preview-title">3D 预览</h2><span id="asset-name" hidden></span></div>
+          <div class="view-tools">
+            <button id="toggle-skeleton" class="icon-button" type="button" aria-pressed="false" aria-label="显示骨架" title="显示骨架" disabled><svg><use href="#bone"/></svg></button>
+            <button id="reset-view" class="icon-button" type="button" aria-label="重置视角" title="重置视角" disabled><svg><use href="#focus"/></svg></button>
+            <a id="download-model" class="outline-button" href="/api/demo.glb" download="paws-demo.glb" hidden><svg><use href="#download"/></svg><span>GLB</span></a>
+            <button id="print-pose" class="outline-button" type="button" hidden><svg><use href="#cube"/></svg>3D 打印</button>
+          </div>
+        </header>
+        <div id="stage" class="stage">
+          <div id="viewer" class="viewer"></div>
+          <p id="viewer-message" class="viewer-message" role="status">加载工作台…</p>
+          <p class="navigation-hint">拖动旋转 · 滚动缩放</p>
+        </div>
+        <div id="player" class="player" hidden>
+          <button id="prev-frame" class="step-frame" type="button" title="上一帧" aria-label="上一帧"><svg><use href="#step-back"/></svg></button>
+          <button id="play-toggle" class="play-button" type="button" aria-label="播放" disabled><svg><use href="#play"/></svg></button>
+          <button id="next-frame" class="step-frame" type="button" title="下一帧" aria-label="下一帧"><svg><use href="#step-forward"/></svg></button>
+          <label class="sr-only" for="timeline">播放进度</label>
+          <input id="timeline" class="timeline" type="range" min="0" max="1000" value="0" step="1" disabled>
+          <span id="timecode" class="timecode">0.0 / 0.0 s</span>
+        </div>
+        <div id="motions" class="motions" hidden>
+          <div class="motion-heading"><h3>动作库</h3><span id="clip-count"></span></div>
+          <div class="motion-controls">
+            <div id="quick-clips" class="quick-clips"></div>
+            <label class="clip-select"><span class="sr-only">全部动作</span><select id="clips" disabled><option value="">全部动作</option></select><svg><use href="#chevron"/></svg></label>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="print-dialog" aria-labelledby="print-title">
+    <header class="dialog-heading"><h2 id="print-title">3D 打印</h2><button id="print-close" type="button" class="icon-button" aria-label="关闭打印预览"><svg><use href="#x"/></svg></button></header>
+    <div class="print-meta"><span id="pose-name"></span><span id="print-size" hidden></span></div>
+    <div id="print-stage">
+      <p id="print-status" class="job-message" role="status"></p>
+    </div>
+    <div class="print-options">
+      <label>最长边 <input id="print-length" type="number" value="100" min="20" max="500" required> mm</label>
+      <label><input type="checkbox" id="print-base" checked> 加椭圆底座</label>
+    </div>
+    <p class="print-help">最长边按整体计算。拖动可旋转检查。打印前请在切片软件中检查薄处和悬空部位，按需添加支撑。</p>
+    <div class="print-actions">
+      <button id="print-stl" type="button" class="primary" disabled>下载 STL</button>
+      <button id="print-3mf" type="button" class="outline-button" disabled>下载 3MF</button>
+    </div>
+  </dialog>
+
+  <dialog id="key-dialog">
+    <form id="key-form" autocomplete="off">
+      <header class="dialog-heading"><h2>API 设置</h2><button id="close-dialog" class="icon-button" type="button" aria-label="关闭"><svg><use href="#x"/></svg></button></header>
+      <div class="segmented">
+        <button id="tripo-tab" type="button" aria-pressed="true">Tripo · 建模</button>
+        <button id="review-tab" type="button" aria-pressed="false">168hours · 校正</button>
+      </div>
+      <p id="key-info"></p>
+      <label for="key" id="key-label">Tripo API Key</label>
+      <input id="key" name="key" type="password" required autocomplete="off" spellcheck="false" maxlength="503">
+      <p id="key-message" class="job-message" role="status" hidden></p>
+      <button id="save-key" class="primary" type="submit">验证并连接</button>
+      <a id="key-link" class="console-link" href="https://developers.tripo3d.com/zh/keys" target="_blank" rel="noreferrer">打开 Tripo 密钥管理</a>
+    </form>
+  </dialog>
+</body>
+</html>

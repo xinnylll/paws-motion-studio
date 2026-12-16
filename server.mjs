@@ -1,0 +1,606 @@
+import express from 'express';
+import multer from 'multer';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createWriteStream, existsSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { inspectGlb } from './scripts/glb.mjs';
+import { loadKey, saveKey } from './scripts/tripo-key.mjs';
+import { requestReview, reviewModel, ReviewError, validateMoves } from './scripts/review.mjs';
+
+const root = import.meta.dirname;
+const data = resolve(process.env.PAWS_DATA_DIR || join(root, '.data'));
+const blender = process.env.BLENDER_BIN || 'C:/Program Files/Blender Foundation/Blender 5.2/blender.exe';
+const addon = process.env.QAR_ROOT || 'D:/sw/quadruped_auto_rig';
+const library = process.env.QAR_LIBRARY || 'D:/sw/beagle_retarget_work/animation_library/贵宾犬_Beagle_动作库.blend';
+const demoSource = process.env.PAWS_DEMO_SOURCE || 'D:/sw/poodle+dog+3d+model1019/tripo_convert_553ec948-5811-462c-a6e6-6f971a856d76.fbx';
+const demoOutput = join(data, 'demo.glb');
+const tripoBase = 'https://openapi.tripo3d.com/v3';
+const model = process.env.TRIPO_MODEL || 'v3.1-20260211';
+const port = Number(process.env.PORT || 4317);
+const maxImageBytes = 20 * 1024 * 1024;
+const views = ['front', 'left', 'back', 'right'];
+const terminal = new Set(['failed', 'cancelled', 'banned', 'expired', 'unknown']);
+const runningStages = new Set(['uploading', 'generating', 'rigging', 'refining', 'animating']);
+const invalidImage = '请上传 JPEG 或 PNG 格式的图片，每张不超过 20 MB。';
+await mkdir(data, { recursive: true });
+
+async function restoreKey(provider, fallback) {
+  const saved = await loadKey(data, provider).catch(() => {
+    console.warn('Could not restore saved key for ' + provider);
+    return '';
+  });
+  return saved || fallback?.trim() || '';
+}
+let apiKey = await restoreKey('tripo', process.env.TRIPO_API_KEY);
+let reviewKey = await restoreKey('168hours', process.env.PAWS_168HOURS_KEY);
+let savingReviewKey = false;
+let savingTripoKey = false;
+let activeJob = null;
+
+class RequestError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function readyToRig() {
+  return existsSync(blender) && existsSync(library) && existsSync(join(addon, 'quadruped_auto_rig', 'core.py'));
+}
+
+function jobFolder(id) {
+  if (!/^[a-f0-9-]{36}$/.test(id)) throw new RequestError('找不到这个任务。', 404);
+  return join(data, id);
+}
+
+async function loadJob(id) {
+  try {
+    return JSON.parse(await readFile(join(jobFolder(id), 'job.json'), 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    throw new RequestError('找不到这个任务。', 404);
+  }
+}
+
+async function saveJob(job, patch) {
+  const folder = jobFolder(job.id);
+  const temporary = join(folder, 'job.tmp');
+  await writeFile(temporary, JSON.stringify({ ...job, ...patch }));
+  // A Windows file reader can briefly hold the previous status during a poll.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, join(folder, 'job.json'));
+      Object.assign(job, patch);
+      return;
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt >= 6) throw error;
+      await sleep(30 * (attempt + 1));
+    }
+  }
+}
+
+function present(job) {
+  const folder = jobFolder(job.id);
+  const raw = existsSync(join(folder, 'source.glb'));
+  const rigged = existsSync(join(folder, 'rigged.glb')) && existsSync(join(folder, 'rigged.blend'));
+  const reviewed = statSync(join(folder, 'reviewed.glb'), { throwIfNoEntry: false });
+  const restart = job.id !== activeJob && runningStages.has(job.stage);
+  const interruptedReview = restart && job.stage === 'refining' && rigged;
+  const failedStage = restart ? job.stage : job.failedStage;
+  const canResume = !interruptedReview && (restart || job.stage === 'failed') && (
+    failedStage === 'animating' ? rigged && readyToRig() :
+    failedStage === 'rigging' ? raw && readyToRig() :
+    raw || Boolean(job.taskId && apiKey) || (job.kind === 'demo' && existsSync(blender))
+  );
+  return {
+    id: job.id, kind: job.kind, clipCount: job.clipCount, triangles: job.triangles,
+    stage: interruptedReview ? 'rig_ready' : restart ? 'failed' : job.stage, progress: job.progress,
+    joints: job.joints, weights: job.weights, draftWeights: job.draftWeights, review: job.review, approvedDraft: job.approvedDraft,
+    skinReviewed: Boolean(job.skinReviewed),
+    refinedUrl: job.revision ? `/api/jobs/${job.id}/${job.revision}.glb` : null,
+    failedStage, modelApproved: Boolean(job.modelApproved || job.stage === 'complete'),
+    rigApproved: Boolean(job.rigApproved || job.stage === 'complete'),
+    message: interruptedReview ? '校正已中断，请检查当前骨架后再决定是否重试。' :
+      restart ? '本地服务已重启。可以继续上次的处理。' : job.message,
+    canResume,
+    sourceUrl: raw ? `/api/jobs/${job.id}/source.glb` : null,
+    riggedUrl: rigged ? `/api/jobs/${job.id}/rigged.glb` : null,
+    resultUrl: job.stage === 'complete' ? `/api/jobs/${job.id}/animated.glb` : null,
+    reviewedUrl: reviewed?.isFile() ? `/api/jobs/${job.id}/reviewed.glb?v=${Math.floor(reviewed.mtimeMs)}` : null,
+  };
+}
+
+async function tripo(path, key, options = {}) {
+  const { headers, ...request } = options;
+  let response;
+  try {
+    response = await fetch(tripoBase + path, {
+      ...request, headers: { ...headers, Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(45000), redirect: 'error',
+    });
+  } catch {
+    throw new RequestError('暂时连不上 Tripo，请检查本机网络。', 503);
+  }
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.code !== 0) {
+    if (response.status === 402 || result?.code === 2010) {
+      throw new RequestError('Tripo 账号余额不足。充值后可重新提交照片。', 402);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new RequestError('Tripo 拒绝了请求，请检查密钥和账号权限。', response.status);
+    }
+    const code = Number.isInteger(result?.code) ? `，错误码 ${result.code}` : '';
+    throw new RequestError(`Tripo 请求失败（HTTP ${response.status}${code}）。`, response.status >= 400 ? response.status : 502);
+  }
+  return result.data;
+}
+
+function imageInfo(buffer) {
+  if (buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return ['png', 'image/png'];
+  if (buffer.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return ['jpg', 'image/jpeg'];
+  throw new RequestError(invalidImage);
+}
+
+async function upload(file, key) {
+  const [extension, mime] = imageInfo(file.buffer);
+  const body = new FormData();
+  body.set('file', new Blob([file.buffer], { type: mime }), `reference.${extension}`);
+  const result = await tripo('/files', key, { method: 'POST', body });
+  if (!result?.file_token) throw new RequestError('Tripo 上传成功后没有返回文件编号。', 502);
+  return result.file_token;
+}
+
+async function newTask(job, files, key) {
+  const inputs = [];
+  for (const { fieldname, ...file } of files) {
+    const token = await upload(file, key);
+    inputs.push({ [fieldname]: token });
+    await saveJob(job, { progress: Math.round(100 * inputs.length / files.length) });
+  }
+  const multi = inputs.length > 1;
+  const body = {
+    model, face_limit: 30000, texture: true, pbr: true,
+    ...(multi ? { inputs } : { input: Object.values(inputs[0])[0] }),
+  };
+  await saveJob(job, { stage: 'generating', progress: 0 });
+  const result = await tripo(`/generation/${multi ? 'multiview' : 'image'}-to-model`, key, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!result?.task_id) throw new RequestError('Tripo 没有返回任务编号。', 502);
+  await saveJob(job, { taskId: result.task_id });
+}
+
+async function waitForModel(job, key) {
+  const deadline = Date.now() + 18 * 60 * 1000;
+  let failures = 0;
+  while (Date.now() < deadline) {
+    let task;
+    try {
+      task = await tripo(`/tasks/${encodeURIComponent(job.taskId)}`, key);
+      failures = 0;
+    } catch (error) {
+      if ((error.status !== 429 && error.status < 500) || ++failures >= 5) throw error;
+      await sleep(4000 * failures);
+      continue;
+    }
+    if (task?.status === 'success') {
+      if (!task.output?.model_url) throw new RequestError('Tripo 任务完成，但未返回模型链接。', 502);
+      return task.output.model_url;
+    }
+    if (terminal.has(task?.status)) {
+      await saveJob(job, { taskId: null });
+      throw new RequestError(`Tripo 任务已结束（${task.status}）。`, 422);
+    }
+    const progress = Math.min(99, Math.max(0, Number(task?.progress) || 0));
+    if (progress !== job.progress) await saveJob(job, { progress });
+    await sleep(3500);
+  }
+  throw new RequestError('Tripo 仍在处理。点击继续处理可查询原任务。', 504);
+}
+
+async function downloadGlb(url, output) {
+  if (new URL(url).protocol !== 'https:') throw new RequestError('Tripo 返回了无效的下载链接。', 502);
+  const temporary = output + '.part';
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(120000) });
+    if (!response.ok || !response.body || !response.url.startsWith('https://')) throw new Error('Download failed');
+    let bytes = 0;
+    const limit = new Transform({ transform(chunk, encoding, done) {
+      bytes += chunk.length;
+      if (bytes > 150 * 1024 * 1024) done(new Error('Model is too large'));
+      else done(null, chunk);
+    } });
+    await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(temporary));
+    await inspectGlb(temporary);
+    await rename(temporary, output);
+  } catch {
+    throw new RequestError('下载 Tripo 原始 GLB 失败。可以用同一个任务重新下载。', 502);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function runBlender(job, phase, source, output, stem = 'rigged') {
+  const folder = jobFolder(job.id);
+  const temporary = join(folder, 'export.glb');
+  const temporaryBlend = join(folder, 'export.blend');
+  const log = createWriteStream(join(folder, `${phase}.log`));
+  const blenderProfile = join(data, 'blender-profile');
+  await mkdir(blenderProfile, { recursive: true });
+  await Promise.all([rm(temporary, { force: true }), rm(temporaryBlend, { force: true })]);
+  const { TRIPO_API_KEY, OPENAI_API_KEY, PAWS_168HOURS_KEY, ...environment } = process.env;
+  const binding = phase === 'rig' || phase === 'refine';
+  const child = spawn(blender, [
+    '--background', '--factory-startup', '--python-exit-code', '1',
+    '--python', join(root, 'scripts', 'rig.py'), '--', '--stage', phase, addon, library, source, temporary,
+    ...(binding ? [temporaryBlend, stem] : []),
+    ...(phase === 'refine' ? [join(folder, stem + '-moves.json')] : []),
+  ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...environment, BLENDER_USER_RESOURCES: blenderProfile, PYTHONUTF8: '1' } });
+  let progressWrites = Promise.resolve();
+  let expectedClips;
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', (line) => {
+    log.write(line + '\n');
+    const match = /^PAWS_PROGRESS (rigging|refining|animating) (\d+)$/.exec(line);
+    if (match && match[1] === job.stage) progressWrites = progressWrites.then(() => saveJob(job, { progress: Number(match[2]) }));
+    const result = /^PAWS_RESULT (\{.*\})$/.exec(line);
+    if (result) expectedClips = JSON.parse(result[1]).clips;
+  });
+  child.stderr.on('data', (line) => log.write(line));
+  const timer = setTimeout(() => child.kill(), 12 * 60 * 1000);
+  try {
+    const code = await new Promise((done, reject) => {
+      child.once('error', reject);
+      child.once('close', done);
+    });
+    await progressWrites;
+    if (code !== 0) throw new Error(`Blender exit ${code}`);
+    const glb = await inspectGlb(temporary);
+    if (!glb.meshes?.length || (phase !== 'source' && !glb.skins?.length)) throw new Error('Model or skeleton missing');
+    if (phase === 'animate' && (!expectedClips || glb.animations?.length !== expectedClips)) {
+      throw new Error('Animation clips missing');
+    }
+    if (binding) await rename(temporaryBlend, join(folder, stem + '.blend'));
+    await rename(temporary, output);
+    return expectedClips;
+  } catch (error) {
+    log.write(String(error) + '\n');
+    const message = {source: 'Blender 没能打开示例模型。', rig: '绑骨失败。请检查模型是否站立且四肢分开。', animate: '套用动作失败。可以重试当前步骤。'};
+    throw new RequestError(message[phase] || '校正未通过骨架或蒙皮检查。已保留上次结果，可减小幅度再试。', 422);
+  } finally {
+    clearTimeout(timer);
+    log.end();
+    await Promise.all([rm(temporary, { force: true }), rm(temporaryBlend, { force: true })]);
+  }
+}
+
+async function readRig(folder, stem) {
+  return JSON.parse(await readFile(join(folder, stem + '.json'), 'utf8'));
+}
+
+async function refine(job, manual) {
+  const folder = jobFolder(job.id);
+  let stem = job.revision || 'rigged';
+  let snapshot = await readRig(folder, stem);
+  await saveJob(job, { progress: 10 });
+  // Old projects contain only static landmarks. Prepare a motion sample before requesting edits.
+  if (!manual && !snapshot.weights.deformation) {
+    const prepared = 'prepared-' + randomUUID();
+    await writeFile(join(folder, prepared + '-moves.json'), JSON.stringify({ moves: [], edits: [] }));
+    await runBlender(job, 'refine', join(folder, stem + '.blend'), join(folder, prepared + '.glb'), prepared);
+    stem = prepared;
+    snapshot = await readRig(folder, stem);
+  }
+  await saveJob(job, { progress: 35 });
+  const review = manual || await requestReview(folder, stem, snapshot, reviewKey);
+  const ready = { stage: 'rig_ready', progress: 100, review };
+  if (!review.moves.length && !review.edits?.length) {
+    if (stem.startsWith('prepared-')) Object.assign(ready, { revision: stem, weights: snapshot.weights });
+    return saveJob(job, ready);
+  }
+  await saveJob(job, { progress: 55 });
+  async function applyPlan(plan) {
+    const revision = 'adjusted-' + randomUUID();
+    await writeFile(join(folder, revision + '-moves.json'), JSON.stringify(plan));
+    await runBlender(job, 'refine', join(folder, stem + '.blend'), join(folder, revision + '.glb'), revision);
+    const { weights } = await readRig(folder, revision);
+    if (!manual && weights.deformation.loss > snapshot.weights.deformation.loss + 1e-7) {
+      throw new ReviewError('建议会增加动作中的网格变形，已保留原版。');
+    }
+    return { revision, weights, review: plan };
+  }
+  let result;
+  try {
+    result = await applyPlan(review);
+  } catch (error) {
+    if (manual || !review.moves.length || !review.edits.length) throw error;
+    result = await applyPlan({ ...review, moves: [], summary: '已保留原关节位置，仅复测蒙皮方案。' });
+  }
+  await saveJob(job, { ...ready, ...result });
+}
+
+async function run(job, phase, files, key, manual) {
+  try {
+    const folder = jobFolder(job.id);
+    const source = join(folder, 'source.glb');
+    if (phase === 'source') {
+      if (!existsSync(source)) {
+        if (job.kind === 'demo') await runBlender(job, 'source', demoSource, source);
+        else if (job.kind === 'import') {
+          const pending = source + '.part';
+          await writeFile(pending, files[0].buffer);
+          try {
+            const model = await inspectGlb(pending);
+            const resources = [...(model.buffers || []), ...(model.images || [])];
+            if (!model.meshes?.length || model.skins?.length || model.animations?.length ||
+                resources.some(item => item.uri && !item.uri.startsWith('data:'))) throw new Error();
+          } catch {
+            await rm(pending, { force: true });
+            throw new RequestError('请导入贴图内嵌、未绑骨且没有动画的 GLB。');
+          }
+          await rename(pending, source);
+        } else {
+          if (!job.taskId) await newTask(job, files, key);
+          await downloadGlb(await waitForModel(job, key), source);
+        }
+      }
+      const glb = await inspectGlb(source);
+      const primitives = glb.meshes?.flatMap(mesh => mesh.primitives) || [];
+      const triangles = primitives.reduce((total, part) => {
+        const count = glb.accessors?.[part.indices ?? part.attributes?.POSITION]?.count;
+        if (!Number.isInteger(count) || count < 3) return total;
+        if (part.mode === 5 || part.mode === 6) return total + count - 2;
+        return total + ((part.mode ?? 4) === 4 ? Math.floor(count / 3) : 0);
+      }, 0);
+      if (!triangles) throw new RequestError('没有找到可用的三角网格，请检查原始模型。');
+      await saveJob(job, { stage: 'model_ready', progress: 100, triangles });
+    } else if (phase === 'rig') {
+      await runBlender(job, 'rig', source, join(folder, 'rigged.glb'));
+      const { bones, weights } = await readRig(folder, 'rigged');
+      await saveJob(job, { stage: 'rig_ready', progress: 100, joints: Object.keys(bones), weights, draftWeights: weights });
+    } else if (phase === 'refine') {
+      await refine(job, manual);
+    } else {
+      const stem = job.approvedDraft ? 'rigged' : job.revision || 'rigged';
+      const clipCount = await runBlender(job, 'animate', join(folder, stem + '.blend'), join(folder, 'animated.glb'));
+      await saveJob(job, { stage: 'complete', progress: 100, clipCount });
+    }
+  } catch (error) {
+    if (phase === 'refine') {
+      const message = error instanceof RequestError || error instanceof ReviewError ? error.message : '校正失败，请检查本地文件。';
+      await saveJob(job, { stage: 'rig_ready', message, progress: 0 });
+      return;
+    }
+    await saveJob(job, {
+      stage: 'failed', failedStage: job.stage,
+      message: error instanceof RequestError ? error.message : '本地处理失败。请检查服务和输出目录。',
+    });
+  } finally {
+    activeJob = null;
+  }
+}
+
+function launch(job, phase, files = [], manual) {
+  activeJob = job.id;
+  void run(job, phase, files, apiKey, manual).catch(error => console.error('Could not save job status.', error.code));
+}
+
+function checkAvailable() {
+  if (activeJob) throw new RequestError('当前已有任务正在处理。', 409);
+}
+
+async function createJob(kind, files = []) {
+  checkAvailable();
+  const id = randomUUID();
+  activeJob = id;
+  const job = { id, kind, stage: kind === 'demo' ? 'generating' : 'uploading', progress: 0 };
+  try {
+    await mkdir(jobFolder(id));
+    await saveJob(job, {});
+  } catch (error) {
+    activeJob = null;
+    throw error;
+  }
+  launch(job, 'source', files);
+  return present(job);
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  const host = req.get('host') || '';
+  if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return res.sendStatus(403);
+  if (req.get('origin') && req.get('origin') !== `http://${host}`) return res.sendStatus(403);
+  res.set('X-Content-Type-Options', 'nosniff');
+  next();
+});
+app.use('/api', (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+app.use(express.json({ limit: '4kb' }));
+
+let printing = false;
+app.post('/api/print', express.raw({ type: 'application/octet-stream', limit: '9mb' }), async (req, res) => {
+  if (!Buffer.isBuffer(req.body) || req.body.length < 144 || req.body.length % 36 || !['0', '1'].includes(req.query.base)) {
+    throw new RequestError('请重新选择要打印的姿势。');
+  }
+  if (!existsSync(blender)) throw new RequestError('未找到本机 Blender，请检查安装位置。');
+  if (printing) throw new RequestError('正在处理另一份打印模型，请稍后重试。', 409);
+  printing = true;
+  let folder;
+  try {
+    folder = await mkdtemp(join(data, 'print-'));
+    const input = join(folder, 'pose.bin');
+    const output = join(folder, 'solid.bin');
+    await writeFile(input, req.body);
+    if (res.destroyed) return;
+    const { TRIPO_API_KEY, OPENAI_API_KEY, PAWS_168HOURS_KEY, ...environment } = process.env;
+    const child = spawn(blender, [
+      '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
+      '--python', join(root, 'scripts', 'print_pose.py'), '--', input, output, req.query.base,
+    ], {
+      windowsHide: true, timeout: 120000, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...environment, BLENDER_USER_RESOURCES: join(folder, 'profile'), PYTHONUTF8: '1' },
+    });
+    const cancel = () => child.kill();
+    res.once('close', cancel);
+    let log = '';
+    child.stdout.on('data', chunk => { log = (log + chunk).slice(-4096); });
+    const code = await new Promise((resolve) => {
+      child.once('error', () => resolve(-1));
+      child.once('close', resolve);
+    });
+    res.off('close', cancel);
+    if (res.destroyed) return;
+    if (code !== 0) {
+      if (log.includes('PRINT_ERROR separate')) throw new RequestError('检测到分离的网格，请换一个姿势或检查模型部件是否相连。');
+      throw new RequestError('这次未能生成封闭实体，请换一帧或检查原始网格。');
+    }
+    res.type('application/octet-stream').send(await readFile(output));
+  } finally {
+    printing = false;
+    if (folder) await rm(folder, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+app.get('/api/config', (_req, res) => res.json({
+  reviewConfigured: Boolean(reviewKey), reviewModel,
+  tripoConfigured: Boolean(apiKey), rigReady: readyToRig(), demoReady: existsSync(demoOutput),
+  demoSourceReady: existsSync(demoSource) && existsSync(blender), activeJob,
+}));
+app.post('/api/key', async (req, res) => {
+  const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  if (!key || /\s/.test(key) || key.length > 256) throw new RequestError('请输入有效的 Tripo API Key。');
+  if (savingTripoKey) throw new RequestError('正在验证并保存密钥，请稍候。', 409);
+  savingTripoKey = true;
+  try {
+    await tripo('/account/balance', key);
+    await saveKey(data, 'tripo', key).catch(() => {
+      throw new RequestError('Windows 加密保存密钥失败。请重试。', 500);
+    });
+    apiKey = key;
+    res.json({ tripoConfigured: true });
+  } finally {
+    savingTripoKey = false;
+  }
+});
+
+app.post('/api/review-key', async (req, res) => {
+  const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  if (!/^sk-[\w-]{15,500}$/.test(key)) throw new RequestError('请填写以 sk- 开头的 168hours API Key。');
+  if (savingReviewKey) throw new RequestError('正在保存密钥，请稍候。', 409);
+  savingReviewKey = true;
+  try {
+    await saveKey(data, '168hours', key);
+    reviewKey = key;
+    res.json({ reviewConfigured: true });
+  } finally {
+    savingReviewKey = false;
+  }
+});
+
+const importGlb = multer({ storage: multer.memoryStorage(), limits: { fileSize: 150 * 1024 * 1024, files: 1, fields: 0 } });
+app.post('/api/import', importGlb.single('model'), async (req, res) => {
+  if (!req.file || !/\.glb$/i.test(req.file.originalname)) throw new RequestError('请选择一个 GLB 模型。');
+  res.status(202).json(await createJob('import', [req.file]));
+});
+
+const photos = multer({ storage: multer.memoryStorage(), limits: { fileSize: maxImageBytes, files: 4, fields: 0 } })
+  .fields(views.map((name) => ({ name, maxCount: 1 })));
+app.post('/api/jobs', (req, _res, next) => {
+  checkAvailable();
+  if (!apiKey) throw new RequestError('请先在 API 设置中连接 Tripo。');
+  next();
+}, photos, async (req, res) => {
+  const files = views.flatMap((view) => req.files?.[view] || []);
+  if (!files.length) throw new RequestError('请先上传参考照片。');
+  if (files.length > 1 && files[0].fieldname !== 'front') throw new RequestError('多视图至少需要一张正面照。');
+  files.forEach((file) => imageInfo(file.buffer));
+  res.status(202).json(await createJob('photo', files));
+});
+app.post('/api/demo', async (_req, res) => {
+  if (!existsSync(demoSource) || !existsSync(blender)) throw new RequestError('本机缺少示例犬模型或 Blender。', 404);
+  res.status(202).json(await createJob('demo'));
+});
+app.get('/api/demo.glb', (_req, res) => res.type('model/gltf-binary').sendFile(demoOutput, { dotfiles: 'allow' }));
+app.get('/api/jobs/:id', async (req, res) => res.json(present(await loadJob(req.params.id))));
+const approvals = {
+  'approve-model': { from: 'model_ready', to: 'model_approved', flag: 'modelApproved' },
+  'approve-rig': { from: 'rig_ready', to: 'rig_approved', flag: 'rigApproved' },
+  'approve-draft': { from: 'rig_ready', to: 'rig_approved', flag: 'rigApproved' },
+};
+app.post('/api/jobs/:id/:action', async (req, res) => {
+  const job = await loadJob(req.params.id);
+  checkAvailable();
+  const current = present(job);
+  const action = req.params.action;
+  const approval = Object.hasOwn(approvals, action) ? approvals[action] : null;
+  let phase;
+  let stage;
+  let manual;
+  if (approval) {
+    if (current.stage !== approval.from) throw new RequestError('这一步还没有可确认的结果。', 409);
+    stage = approval.to;
+    if (approval.flag === 'rigApproved') job.approvedDraft = action === 'approve-draft';
+  } else if (['refine', 'adjust'].includes(action) && current.stage === 'rig_ready' && current.riggedUrl) {
+    if (!job.joints) throw new RequestError('旧版工程缺少关节数据，请重新导入原始 GLB 并绑骨。', 409);
+    if (action === 'adjust') {
+      const moves = validateMoves([req.body], job.joints);
+      if (!moves.length) throw new RequestError('请先设置关节位移。');
+      manual = { moves, summary: '已重新计算蒙皮。' };
+    } else if (!reviewKey) throw new RequestError('请先在 API 设置中填写 168hours Key。');
+    phase = 'refine';
+    stage = 'refining';
+  } else if (action === 'rig' && job.stage === 'model_approved' && current.sourceUrl) {
+    phase = 'rig'; stage = 'rigging';
+  } else if (action === 'animate' && job.stage === 'rig_approved' && current.riggedUrl) {
+    phase = 'animate'; stage = 'animating';
+  } else if (action === 'resume' && current.canResume) {
+    stage = current.failedStage === 'uploading' ? 'generating' : current.failedStage;
+    phase = stage === 'rigging' ? 'rig' : stage === 'animating' ? 'animate' : 'source';
+  } else {
+    throw new RequestError('请先确认上一步的结果。', 409);
+  }
+  if (phase && phase !== 'source' && !readyToRig()) {
+    throw new RequestError('请检查本机 Blender、四足绑骨插件和动作库路径。', 503);
+  }
+  // Reserve the worker before saving so two simultaneous requests cannot start it twice.
+  activeJob = job.id;
+  try {
+    await saveJob(job, { stage, progress: approval ? 100 : 0, message: null, failedStage: null,
+      ...(approval ? { [approval.flag]: true } : {}) });
+  } catch (error) {
+    activeJob = null;
+    throw error;
+  }
+  if (phase) launch(job, phase, [], manual);
+  else activeJob = null;
+  res.status(phase ? 202 : 200).json(present(job));
+});
+app.get('/api/jobs/:id/:asset', async (req, res) => {
+  const job = await loadJob(req.params.id);
+  const asset = req.params.asset;
+  const draft = asset === 'animated.glb' && job.stage === 'complete';
+  const adjusted = job.revision && asset === job.revision + '.glb';
+  if (!draft && !adjusted && !['source.glb', 'reviewed.glb', 'rigged.glb'].includes(asset)) throw new RequestError('找不到模型文件。', 404);
+  res.type('model/gltf-binary');
+  if (req.query.download === '1') res.attachment(`paws-${asset}`).type('model/gltf-binary');
+  res.sendFile(join(jobFolder(job.id), asset), { dotfiles: 'allow' });
+});
+
+app.use('/vendor/three', express.static(join(root, 'node_modules', 'three')));
+app.use(express.static(join(root, 'public')));
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = error instanceof multer.MulterError || error instanceof ReviewError ? 400 : Number(error.status) || 500;
+  const uploadError = req.path === '/api/import' ? '请选择不超过 150 MB 的 GLB。' : invalidImage;
+  const message = error instanceof multer.MulterError ? uploadError :
+    error instanceof RequestError || error instanceof ReviewError ? error.message : status === 404 ? '文件不存在。' : '本地服务暂时无法处理请求。';
+  res.status(status).json({ error: message });
+});
+
+app.listen(port, '127.0.0.1', () => console.log(`PAWS Motion Studio · http://127.0.0.1:${port}`));

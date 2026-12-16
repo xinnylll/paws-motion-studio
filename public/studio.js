@@ -1,0 +1,554 @@
+import { DogViewer } from './viewer.js';
+import { openPrint } from './print.js';
+
+const $ = (id) => document.getElementById(id);
+const icons = (name) => `<svg aria-hidden="true"><use href="#${name}"/></svg>`;
+const labels = { front: '正面（必填）', left: '左侧', back: '背面', right: '右侧' };
+const featured = new Map([
+  ['Idle_1', '待机'], ['Walk_F_IP', '走路'], ['Run_F_IP', '跑步'],
+  ['Sitting_loop_1', '坐下'], ['Drink_loop', '喝水'], ['Lie_Sleep_loop', '睡觉'],
+]);
+const single = { file: null, url: null };
+const multi = new Map();
+const busyStages = new Set(['uploading', 'generating', 'rigging', 'refining', 'animating']);
+const processingText = {
+  uploading: '正在上传照片', generating: '正在生成模型', rigging: '正在绑定骨架', animating: '正在套用动作',
+  refining: '正在分析动作变形并调整蒙皮',
+};
+const jobKey = 'paws-motion-current-job';
+const linkedJob = new URLSearchParams(location.search).get('job');
+let mode = 'single';
+let step = 'model';
+let viewer;
+let config = {};
+let job;
+let currentAsset;
+let submitting = false;
+let timer;
+let draftSelected = false;
+let keyProvider = 'tripo';
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '本地服务请求失败。');
+  return data;
+}
+
+function status(element, message = '', error = false) {
+  element.textContent = message;
+  element.hidden = !message;
+  element.classList.toggle('error', error);
+}
+
+function jobStatus(message = '', error = false, progress = null) {
+  status($('job-message'), message, error);
+  $('job-progress').hidden = progress === null;
+  if (progress > 0) $('job-progress').value = progress;
+  else $('job-progress').removeAttribute('value');
+  $('job-feedback').hidden = !message && progress === null && $('resume').hidden;
+}
+
+function busy() {
+  return submitting || busyStages.has(job?.stage);
+}
+
+function setConfig(next) {
+  config = { ...config, ...next };
+  $('api-dot').classList.toggle('connected', Boolean(config.tripoConfigured && config.reviewConfigured));
+  $('settings').title = `Tripo ${config.tripoConfigured ? '已配置' : '待配置'} · 168hours ${config.reviewConfigured ? '已配置' : '待配置'}`;
+  updateButtons();
+}
+
+function updateButtons() {
+  const ready = mode === 'single' ? Boolean(single.file) : multi.get('front').file && [...multi.values()].filter((slot) => slot.file).length >= 2;
+  $('generate').disabled = busy() || !ready || !config.ready;
+  $('demo').disabled = busy() || !config.demoSourceReady;
+  $('import-glb').disabled = busy() || !config.ready;
+  for (const id of ['refine', 'adjust', 'draft', 'adjusted']) $(id).disabled = busy();
+  $('refine').textContent = config.reviewConfigured ? 'AI 自动校正蒙皮与骨架' : '设置 168hours Key';
+  $('new-job').disabled = busy();
+  for (const id of ['approve-model', 'approve-rig', 'resume']) $(id).disabled = busy();
+  for (const id of ['rig-start', 'animation-start']) $(id).disabled = busy() || !config.rigReady;
+}
+
+function changeMode(next) {
+  mode = next;
+  for (const button of $('mode').children) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  $('upload-zone').hidden = mode !== 'single';
+  $('multi-zone').hidden = mode !== 'multi';
+  document.querySelector('.photo-tip').textContent = mode === 'single'
+    ? '建议用全身站立照，让四条腿清楚可见。'
+    : '至少上传正面和另一个角度。请使用同一只狗的站立照。';
+  updateButtons();
+}
+
+function setupSlot(slot, parts) {
+  const { zone, choose, input, placeholder, image, remove, label } = parts;
+  function select(file) {
+    if (file && (!/\.(jpe?g|png)$/i.test(file.name) || file.size === 0 || file.size > 20 * 1024 * 1024)) {
+      jobStatus('请选择不超过 20 MB 的 JPG 或 PNG 照片。', true);
+      return;
+    }
+    const clearUploadError = !busy() && !job?.message;
+    if (clearUploadError) jobStatus();
+    if (slot.url) URL.revokeObjectURL(slot.url);
+    slot.file = file;
+    slot.url = file ? URL.createObjectURL(file) : null;
+    if (slot.url) image.src = slot.url;
+    else image.removeAttribute('src');
+    image.hidden = remove.hidden = !file;
+    placeholder.hidden = Boolean(file);
+    if (label) label.hidden = !file;
+    updateButtons();
+  }
+  choose.addEventListener('click', () => input.click());
+  input.addEventListener('change', () => {
+    if (input.files[0]) select(input.files[0]);
+    input.value = '';
+  });
+  remove.addEventListener('click', () => { select(null); choose.focus(); });
+  zone.addEventListener('dragover', (event) => { event.preventDefault(); zone.classList.add('is-dragging'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('is-dragging'));
+  zone.addEventListener('drop', (event) => {
+    event.preventDefault();
+    zone.classList.remove('is-dragging');
+    if (event.dataTransfer.files[0]) select(event.dataTransfer.files[0]);
+  });
+}
+
+setupSlot(single, {
+  zone: $('upload-zone'), choose: $('choose-file'), input: $('file'), placeholder: $('placeholder'),
+  image: $('single-thumb'), remove: $('remove-file'),
+});
+for (const [view, label] of Object.entries(labels)) {
+  const zone = document.createElement('div');
+  zone.className = 'multi-slot';
+  zone.innerHTML = `<button class="file-hit" type="button" aria-label="上传${label}"></button>
+    <input type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png" hidden>
+    <div class="upload-copy">${icons('upload')}<span>${label}</span></div>
+    <img alt="${label}参考照片" hidden><span class="slot-label" hidden>${label}</span>
+    <button class="icon-button remove-file" aria-label="移除${label}" type="button" hidden>${icons('x')}</button>`;
+  $('multi-zone').append(zone);
+  const [choose, input, placeholder, image, slotLabel, remove] = zone.children;
+  const slot = { file: null, url: null };
+  multi.set(view, slot);
+  setupSlot(slot, { zone, choose, input, placeholder, image, remove, label: slotLabel });
+}
+$('mode').addEventListener('click', (event) => {
+  const next = event.target.closest('button')?.dataset.mode;
+  if (next) changeMode(next);
+});
+
+function keyTab(provider) {
+  keyProvider = provider;
+  const ai = provider === 'review';
+  const name = ai ? '168hours' : 'Tripo';
+  $('key-form').reset();
+  $('tripo-tab').setAttribute('aria-pressed', String(!ai));
+  $('review-tab').setAttribute('aria-pressed', String(ai));
+  $('key-label').textContent = name + ' API Key';
+  $('key-info').textContent = (ai ? `蒙皮与骨架校正使用 www.168hours.top 的 ${config.reviewModel}。` : '使用照片生成带贴图的网格。') +
+    '密钥由 Windows 在本机加密保存，重启后自动读取。';
+  $('save-key').textContent = ai ? '保存密钥' : '验证并连接';
+  $('key-link').hidden = ai;
+  $('key-link').textContent = '打开 ' + name + ' 密钥管理';
+  status($('key-message'), config[provider + 'Configured'] ? name + ' 已配置，输入新密钥可更换。' : '');
+}
+
+function openSettings(provider) {
+  keyTab(provider);
+  $('key-dialog').showModal();
+}
+
+$('settings').addEventListener('click', () => openSettings(config.tripoConfigured ? 'review' : 'tripo'));
+$('tripo-tab').addEventListener('click', () => keyTab('tripo'));
+$('review-tab').addEventListener('click', () => keyTab('review'));
+$('close-dialog').addEventListener('click', () => $('key-dialog').close());
+$('key-dialog').addEventListener('close', () => $('key-form').reset());
+$('key-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('save-key');
+  const ai = keyProvider === 'review';
+  button.disabled = $('tripo-tab').disabled = $('review-tab').disabled = true;
+  status($('key-message'), ai ? '正在保存…' : '正在连接 Tripo…');
+  try {
+    const next = await api(ai ? '/api/review-key' : '/api/key', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: $('key').value.trim() }),
+    });
+    setConfig(next);
+    $('key-dialog').close();
+    if (job?.stage === 'failed') void poll(job.id);
+  } catch (error) {
+    status($('key-message'), error.message, true);
+  } finally {
+    button.disabled = $('tripo-tab').disabled = $('review-tab').disabled = false;
+  }
+});
+
+function preferredStep(next) {
+  if (next?.rigApproved || next?.reviewedUrl) return 'animation';
+  return next?.modelApproved ? 'rig' : 'model';
+}
+
+function jointLabel(name) {
+  const [part, side] = name.split('.');
+  const names = {
+    root: '骨盆', spine_01: '腰部', spine_02: '背部', spine_03: '胸部', neck: '颈部', head: '头部',
+    c_ear_01: '耳根', c_ear_02: '耳中段', c_tail_00: '尾根', c_tail_01: '尾部 1', c_tail_02: '尾部 2', c_tail_03: '尾部 3',
+    c_thigh_b: '髋部', thigh_stretch: '膝部', leg_stretch: '跗关节', foot: '后爪', toes_01: '后趾',
+    c_thigh_b_dupli_001: '肩部', thigh_stretch_dupli_001: '肘部', leg_stretch_dupli_001: '腕部',
+    foot_dupli_001: '前爪', toes_01_dupli_001: '前趾',
+  };
+  return (side === 'l' ? '左' : side === 'r' ? '右' : '') + (names[part] || part);
+}
+
+function skinSummary(weights) {
+  const check = weights?.deformation;
+  if (!check) return '';
+  const count = check.changedVertices.toLocaleString();
+  return check.changedVertices
+    ? `已调整 ${count} 个顶点的蒙皮权重，复测 ${check.frames} 帧。`
+    : `已检查 ${check.frames} 帧。`;
+}
+
+function drawRig() {
+  const ready = job?.stage === 'rig_ready';
+  const comparing = Boolean(job?.refinedUrl);
+  $('rig-versions').hidden = !comparing;
+  $('draft').setAttribute('aria-pressed', String(draftSelected));
+  $('adjusted').setAttribute('aria-pressed', String(!draftSelected));
+  $('adjustments').hidden = !ready || !job?.joints || draftSelected;
+  $('approve-rig').hidden = !ready;
+  $('approve-rig').textContent = comparing ? (draftSelected ? '确认使用初稿' : '确认使用校正版') : '确认骨架';
+  const review = job?.review;
+  const changes = review?.moves.map(move => jointLabel(move.bone)) || [];
+  const detail = changes.length ? '已调整' + changes.join('、') + '。' : '';
+  const decision = review?.edits && !job.weights.deformation?.changedVertices ? '本次未采用新的权重调整。' : '';
+  status($('review-summary'), review && !draftSelected ? detail + decision + review.summary : '');
+  const weights = draftSelected ? job?.draftWeights : job?.weights;
+  status($('weights'), weights ? `${skinSummary(weights)}网格共 ${weights.vertices.toLocaleString()} 个顶点，未绑定 ${weights.unweighted} 个。` : '');
+  if (job?.joints && $('joint').dataset.job !== job.id) {
+    $('joint').replaceChildren(...job.joints.map(name => new Option(jointLabel(name), name)));
+    $('joint').dataset.job = job.id;
+    $('joint-form').reset();
+    $('joint-editor').open = false;
+  }
+}
+
+function drawSteps() {
+  const done = {
+    model: Boolean(job?.modelApproved),
+    rig: Boolean(job?.rigApproved || job?.reviewedUrl),
+    animation: Boolean(job?.resultUrl || job?.reviewedUrl),
+  };
+  for (const button of $('steps').querySelectorAll('button')) {
+    const target = button.dataset.step;
+    button.parentElement.dataset.done = String(done[target]);
+    button.disabled = (target === 'rig' && !job?.modelApproved) || (target === 'animation' && preferredStep(job) !== 'animation');
+    if (target === step) button.setAttribute('aria-current', 'step');
+    else button.removeAttribute('aria-current');
+    $(`${target}-panel`).hidden = target !== step;
+  }
+  const running = busyStages.has(job?.stage);
+  $('new-job').hidden = !job;
+  $('model-title').textContent = job?.sourceUrl ? '检查模型' : '参考照片';
+  $('photo-controls').hidden = Boolean(job?.sourceUrl);
+  $('model-review').hidden = !job?.sourceUrl;
+  status($('mesh-info'), job?.triangles ? `网格含 ${job.triangles.toLocaleString()} 个三角面` : '');
+  $('approve-model').hidden = job?.stage !== 'model_ready';
+  $('rig-start').hidden = job?.stage !== 'model_approved';
+  drawRig();
+  $('animation-start').hidden = job?.stage !== 'rig_approved';
+  $('rig-copy').textContent = job?.rigApproved ? `动作使用已确认的${job.refinedUrl && !job.approvedDraft ? '校正版' : '插件初稿'}。` :
+    job?.riggedUrl ? '检查耳根、尾根和四肢。确认当前版本后再套用动作。'
+    : job?.stage === 'complete' ? '此任务已有动作结果，可在第三步查看。' : '模型已确认，可以生成骨架和蒙皮。';
+  const skin = skinSummary(job?.approvedDraft ? job.draftWeights : job?.weights);
+  $('animation-copy').textContent = job?.reviewedUrl && !job.skinReviewed ? '人工校准版已发布。' : job?.resultUrl ? `${skin}已套用 ${job.clipCount} 个动作。`
+    : '骨架已确认。可以套用 Beagle 动作库。';
+  $('resume').hidden = !job?.canResume || Boolean(job?.reviewedUrl);
+  let message = running ? processingText[job.stage] : job?.message;
+  if (job?.kind === 'demo' && job.stage === 'generating') message = '正在载入示例模型';
+  if (job?.kind === 'import' && running && job.stage === 'uploading') message = '正在检查 GLB 网格';
+  if (running && job.progress > 0) message += ` ${job.progress}%`;
+  if (!config.rigReady && step === 'rig' && job?.stage === 'model_approved') message = '本机 Blender、绑骨插件或动作库尚未配置。';
+  jobStatus(job?.reviewedUrl ? '' : message, Boolean(job?.message && !job.reviewedUrl), running ? job.progress : null);
+  updateButtons();
+}
+
+function readableClip(name) {
+  return featured.get(name) || name.replace(/_/g, ' ');
+}
+
+function updatePlayback() {
+  const playing = Boolean(viewer?.playing);
+  $('play-toggle').innerHTML = icons(playing ? 'pause' : 'play');
+  $('play-toggle').setAttribute('aria-label', playing ? '暂停' : '播放');
+}
+
+function setClip(index, play = false) {
+  const clip = viewer.clips[index];
+  if (!clip) return;
+  viewer.select(clip, play);
+  $('clips').value = String(index);
+  for (const button of $('quick-clips').children) button.setAttribute('aria-pressed', String(Number(button.value) === index));
+  updatePlayback();
+}
+
+function refreshClips() {
+  $('print-pose').hidden = !viewer?.root;
+  const clips = viewer?.clips || [];
+  $('quick-clips').replaceChildren();
+  const options = clips.map((clip, index) => new Option(readableClip(clip.name), index));
+  $('clips').replaceChildren(...(options.length ? options : [new Option('全部动作', '')]));
+  for (const [name, label] of featured) {
+    const index = clips.findIndex((clip) => clip.name === name);
+    if (index < 0) continue;
+    const button = document.createElement('button');
+    button.className = 'clip-button';
+    button.type = 'button';
+    button.textContent = label;
+    button.value = index;
+    button.addEventListener('click', () => setClip(index, true));
+    $('quick-clips').append(button);
+  }
+  const hasClips = clips.length > 0;
+  $('print-tip').hidden = !hasClips;
+  $('player').hidden = $('motions').hidden = !hasClips;
+  $('clip-count').textContent = hasClips ? `${clips.length} 个动作` : '';
+  $('clips').disabled = $('play-toggle').disabled = $('timeline').disabled = !hasClips;
+  if (hasClips) setClip(Math.max(0, clips.findIndex((clip) => clip.name === 'Walk_F_IP')));
+  else {
+    $('timeline').value = 0;
+    $('timecode').textContent = '0.0 / 0.0 s';
+    updatePlayback();
+  }
+}
+
+async function showAsset(asset) {
+  if (!asset) {
+    if (currentAsset) viewer?.clear();
+    currentAsset = null;
+    $('asset-name').hidden = $('download-model').hidden = true;
+    $('toggle-skeleton').disabled = $('reset-view').disabled = true;
+    refreshClips();
+    if (viewer) status($('viewer-message'), step === 'model' ? '模型将在这里预览。' : '这一步的结果将在这里预览。');
+    return;
+  }
+  if (asset.url === currentAsset?.url) {
+    if (asset.skeleton !== currentAsset.skeleton) showSkeleton(Boolean(asset.skeleton));
+    currentAsset.skeleton = asset.skeleton;
+    return;
+  }
+  currentAsset = asset;
+  $('asset-name').textContent = asset.label;
+  $('asset-name').hidden = false;
+  const download = $('download-model');
+  const downloadUrl = new URL(asset.url, location.origin);
+  if (!asset.demo) downloadUrl.searchParams.set('download', '1');
+  download.href = downloadUrl;
+  download.download = `paws-${asset.file || 'model'}.glb`;
+  download.lastElementChild.textContent = '下载 GLB';
+  download.hidden = false;
+  if (!viewer) return;
+  viewer.clear();
+  refreshClips();
+  $('toggle-skeleton').disabled = $('reset-view').disabled = true;
+  status($('viewer-message'), `正在加载${asset.label}…`);
+  try {
+    const loaded = await viewer.load(asset.url);
+    if (!loaded || currentAsset !== asset) return;
+    status($('viewer-message'));
+    $('toggle-skeleton').disabled = !viewer.skeleton;
+    showSkeleton(Boolean(asset.skeleton));
+    $('reset-view').disabled = false;
+    refreshClips();
+  } catch (error) {
+    if (currentAsset !== asset) return;
+    console.warn('3D model preview failed:', error);
+    status($('viewer-message'), '浏览器无法预览这个模型。可下载 GLB 查看。');
+  }
+}
+
+function previewStep() {
+  const raw = job?.sourceUrl && { url: job.sourceUrl, label: job.kind === 'demo' ? '示例原始模型' : '原始模型', file: 'source' };
+  const useRevision = job?.refinedUrl && !(step === 'rig' ? draftSelected : job.approvedDraft);
+  const rigged = job?.riggedUrl && {
+    url: useRevision ? job.refinedUrl : job.riggedUrl, label: useRevision ? '校正版' : '骨架初稿',
+    file: useRevision ? 'adjusted' : 'rigged', skeleton: step === 'rig',
+  };
+  if (!job && config.demoReady) return void showAsset({ url: '/api/demo.glb', label: '校准示例', demo: true, file: 'demo' });
+  if (step === 'model') return void showAsset(raw);
+  if (step === 'rig') return void showAsset(rigged || raw);
+  if (job?.reviewedUrl) return void showAsset({ url: job.reviewedUrl, label: job.skinReviewed ? 'AI 蒙皮校正版' : '人工校准版', file: 'reviewed' });
+  if (job?.resultUrl) return void showAsset({ url: job.resultUrl, label: '动作预览', file: 'animated' });
+  void showAsset(rigged || raw);
+}
+
+function showJob(next, navigate = false) {
+  if (next.refinedUrl && next.refinedUrl !== job?.refinedUrl) {
+    for (const axis of ['dx', 'dy', 'dz']) $(axis).value = '0';
+  }
+  if (job?.id !== next.id || next.refinedUrl !== job?.refinedUrl || navigate) draftSelected = Boolean(next.approvedDraft);
+  if (navigate || job?.id !== next.id) step = preferredStep(next);
+  job = next;
+  if (next.id !== linkedJob) localStorage.setItem(jobKey, next.id);
+  drawSteps();
+  previewStep();
+}
+
+function schedulePoll(id, delay = 1400) {
+  clearTimeout(timer);
+  timer = setTimeout(() => { void poll(id); }, delay);
+}
+
+function watchJob(next) {
+  if (busyStages.has(next.stage)) schedulePoll(next.id);
+  // A completed draft remains open while that model is being reviewed.
+  else if (!next.reviewedUrl && next.resultUrl) schedulePoll(next.id, 8000);
+}
+
+async function poll(id) {
+  try {
+    const next = await api(`/api/jobs/${id}`);
+    if (job?.id !== id) return;
+    showJob(next);
+    watchJob(next);
+  } catch {
+    if (job?.id !== id) return;
+    jobStatus('暂时连不上本地服务，正在重试…', true);
+    schedulePoll(id);
+  }
+}
+
+async function submit(path, body, headers) {
+  submitting = true;
+  updateButtons();
+  try {
+    const next = await api(path, { method: 'POST', body, headers });
+    showJob(next, true);
+    watchJob(next);
+  } catch (error) {
+    jobStatus(error.message, true);
+  } finally {
+    submitting = false;
+    updateButtons();
+  }
+}
+
+$('generate').addEventListener('click', () => {
+  if (busy()) return;
+  if (!config.tripoConfigured) { openSettings('tripo'); return; }
+  const data = new FormData();
+  if (mode === 'single') data.set('front', single.file);
+  else for (const [view, slot] of multi) if (slot.file) data.set(view, slot.file);
+  void submit('/api/jobs', data);
+});
+$('demo').addEventListener('click', () => { if (!busy()) void submit('/api/demo'); });
+$('import-glb').addEventListener('click', () => $('glb-file').click());
+$('glb-file').addEventListener('change', () => {
+  const file = $('glb-file').files[0];
+  $('glb-file').value = '';
+  if (!file || busy()) return;
+  if (file.size > 150 * 1024 * 1024) return jobStatus('请选择不超过 150 MB 的 GLB。', true);
+  const body = new FormData();
+  body.set('model', file);
+  void submit('/api/import', body);
+});
+$('refine').addEventListener('click', () => {
+  if (!config.reviewConfigured) return openSettings('review');
+  if (!busy()) void submit(`/api/jobs/${job.id}/refine`);
+});
+$('joint-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (busy()) return;
+  const move = { bone: $('joint').value };
+  for (const axis of ['dx', 'dy', 'dz']) move[axis] = $(axis).valueAsNumber / 100;
+  void submit(`/api/jobs/${job.id}/adjust`, JSON.stringify(move), { 'Content-Type': 'application/json' });
+});
+for (const id of ['draft', 'adjusted']) $(id).addEventListener('click', () => {
+  draftSelected = id === 'draft';
+  drawRig();
+  previewStep();
+});
+$('approve-rig').addEventListener('click', () => {
+  const action = draftSelected ? 'approve-draft' : 'approve-rig';
+  if (!busy()) void submit(`/api/jobs/${job.id}/${action}`);
+});
+$('steps').addEventListener('click', (event) => {
+  const target = event.target.closest('button');
+  if (!target || target.disabled || target.dataset.step === step) return;
+  step = target.dataset.step;
+  drawSteps();
+  previewStep();
+});
+$('new-job').addEventListener('click', () => {
+  if (busy()) return;
+  clearTimeout(timer);
+  if (linkedJob && job?.id === linkedJob) history.replaceState(null, '', location.pathname);
+  else localStorage.removeItem(jobKey);
+  job = null;
+  step = 'model';
+  drawSteps();
+  previewStep();
+});
+for (const [id, action] of Object.entries({
+  'approve-model': 'approve-model', 'rig-start': 'rig', 'animation-start': 'animate', resume: 'resume',
+})) $(id).addEventListener('click', () => { if (!busy() && job) void submit(`/api/jobs/${job.id}/${action}`); });
+$('clips').addEventListener('change', (event) => setClip(Number(event.target.value), true));
+$('play-toggle').addEventListener('click', () => { viewer.playing = !viewer.playing; updatePlayback(); });
+$('timeline').addEventListener('input', (event) => {
+  viewer.seek(Number(event.target.value) / 1000);
+  updatePlayback();
+});
+for (const [id, direction] of [['prev-frame', -1], ['next-frame', 1]]) {
+  $(id).addEventListener('click', () => { viewer.stepFrame(direction); updatePlayback(); });
+}
+$('print-pose').addEventListener('click', () => {
+  viewer.playing = false;
+  updatePlayback();
+  openPrint(viewer, viewer.action ? readableClip(viewer.action.getClip().name) : currentAsset.label);
+});
+$('reset-view').addEventListener('click', () => viewer.resetView());
+function showSkeleton(visible) {
+  if (!viewer?.skeleton) visible = false;
+  if (viewer?.skeleton) viewer.skeleton.visible = visible;
+  $('toggle-skeleton').setAttribute('aria-pressed', String(visible));
+  $('toggle-skeleton').setAttribute('aria-label', visible ? '隐藏骨架' : '显示骨架');
+  $('toggle-skeleton').title = visible ? '隐藏骨架' : '显示骨架';
+}
+$('toggle-skeleton').addEventListener('click', () => showSkeleton(!viewer?.skeleton?.visible));
+
+try {
+  viewer = new DogViewer($('viewer'), (current, total) => {
+    $('timeline').value = total ? Math.round(1000 * current / total) : 0;
+    $('prev-frame').disabled = current <= 1e-5;
+    $('next-frame').disabled = current >= total - 1e-5;
+    const time = `${current.toFixed(2)} / ${total.toFixed(2)} s`;
+    if ($('timecode').textContent !== time) $('timecode').textContent = time;
+  });
+} catch {
+  status($('viewer-message'), '当前浏览器的 WebGL 不可用。可以下载 GLB 查看结果。');
+}
+
+try {
+  setConfig({ ...(await api('/api/config')), ready: true });
+  const id = linkedJob || config.activeJob || localStorage.getItem(jobKey);
+  let restored;
+  if (id) {
+    try { restored = await api(`/api/jobs/${encodeURIComponent(id)}`); }
+    catch {
+      if (linkedJob) throw new Error('无法读取链接中的任务。');
+      localStorage.removeItem(jobKey);
+    }
+  }
+  if (restored) {
+    showJob(restored);
+    watchJob(restored);
+  } else {
+    drawSteps();
+    previewStep();
+  }
+} catch {
+  jobStatus(linkedJob && config.ready ? '无法读取链接中的任务。' : '无法连接本地服务。', true);
+}
