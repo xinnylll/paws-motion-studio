@@ -6,6 +6,7 @@ import bpy
 import numpy as np
 
 from skin import ramp
+from fit_joints import displaced, fit_skin, move_pivots, pivot_offsets, pose_subset
 
 
 SAMPLES = 7
@@ -261,6 +262,50 @@ def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False
         if gain < .0005:
             break
 
+    tuning = {}
+    if stem == 'rigged' and auto:
+        # Only the initial bind may reposition pivots. Keep subsequent hand edits intact.
+        ids = pose_subset(matrices, min(14, max(2, 200000 // len(points))))
+        proposed = pivot_offsets(rig, names, weights, matrices[ids],
+                                 skin_positions(points, weights, matrices[ids]), edges, rest)
+        for scale in (1., .5, .25) if proposed else ():
+            offsets_fit = {k: v * scale for k, v in proposed.items()}
+            trial = displaced(rig, names, matrices, offsets_fit)
+            result = audit(points, weights, trial, labels, offsets, edges, rest, triangles, area)
+            if not improves(best, result):
+                continue
+            previous = move_pivots(addon, context, rig, offsets_fit)
+            new_labels, actual, new_offsets = pose_matrices(addon, context, rig, mesh, library, names)
+            actual[:, :, :, 3] /= height
+            if new_labels != labels or new_offsets != offsets:
+                raise ValueError('Motion sample order changed during fitting')
+            # A lower shoulder changes the anatomical cut-off for a few upper arm vertices.
+            # Re-project their weights onto the remaining legal influences before scoring.
+            spatial = addon.core.WeightModel(rig)
+            legal = weights.copy()
+            for v in mesh.data.vertices:
+                point = transform @ v.co
+                for k in np.flatnonzero(legal[v.index]):
+                    if spatial.allowed(point, names[k]) <= 1e-6:
+                        legal[v.index, k] = 0
+            totals = legal.sum(1)
+            if np.all(totals > 1e-6):
+                legal /= totals[:, None]
+                result = audit(points, legal, actual, labels, offsets, edges, rest, triangles, area)
+            if np.all(totals > 1e-6) and improves(best, result):
+                tuning['pivots'] = {k: v.round(6).tolist() for k, v in offsets_fit.items()}
+                tuning['pivotLoss'] = result['loss']
+                best, matrices, weights = result, actual, legal
+                break
+            move_pivots(addon, context, rig, offsets_fit, restore=previous)
+        candidate = fit_skin(points, weights, matrices[ids], edges, rest)
+        for scale in (1., .5, .25):
+            trial = weights + scale * (candidate - weights)
+            result = inspect(trial)
+            if improves(best, result):
+                tuning['skinLoss'] = result['loss']
+                weights, best = trial, result
+                break
     changes = np.abs(original - weights) > 1e-8
     for vertex, bone in zip(*np.nonzero(changes)):
         groups[bone].add([int(vertex)], float(weights[vertex, bone]), 'REPLACE')
@@ -276,4 +321,4 @@ def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False
     return {'version': 2, 'frames': len(labels), 'initialLoss': initial, 'loss': best['loss'],
             'clips': best['clips'], 'peak': best['peak'], 'collapsed': best['collapsed'],
             'rounds': rounds, 'changedVertices': int(changes.any(axis=1).sum()), 'applied': applied,
-            'hotspots': zones(best)}
+            'tuning': tuning, 'hotspots': zones(best)}

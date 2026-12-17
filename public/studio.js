@@ -285,6 +285,7 @@ function drawSteps() {
   let message = running ? processingText[job.stage] : job?.message;
   if (job?.stage === 'refining' && job.reviewRound) message = `AI 校正第 ${job.reviewRound} / ${job.reviewLimit} 轮`;
   if (job?.stage === 'rigging' && job.progress >= 85) message = '正在复测动作库并优化权重';
+  if (job?.stage === 'animating' && job.progress >= 77) message = job.progress >= 82 ? '正在导出动作' : '正在生成并复测纠正形态键';
   if (job?.kind === 'demo' && job.stage === 'generating') message = '正在载入示例模型';
   if (job?.kind === 'import' && running && job.stage === 'uploading') message = '正在检查 GLB 网格';
   if (running && job.progress > 0) message += ` ${job.progress}%`;
@@ -299,7 +300,10 @@ function readableClip(name) {
 
 function refreshAudit() {
   const report = (job?.approvedDraft ? job.draftWeights : job?.weights)?.deformation;
-  const rows = report?.clips || [];
+  const corrected = viewer?.correctiveCount && viewer.correctives && job?.correctives?.clips;
+  const rows = corrected
+    ? Object.entries(corrected).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.worstLoss - a.worstLoss)
+    : report?.clips || [];
   const select = $('inspect-clip');
   $('motion-check').hidden = step !== 'animation' || !rows.length || !viewer?.clips.length ||
     currentAsset?.demo || Boolean(job?.reviewedUrl && !job.skinReviewed);
@@ -355,6 +359,11 @@ function refreshClips() {
     $('quick-clips').append(button);
   }
   const hasClips = clips.length > 0;
+  $('corrective-panel').hidden = !hasClips || !viewer.correctiveCount;
+  if (!$('corrective-panel').hidden) {
+    $('corrective-toggle').checked = viewer.correctives;
+    $('corrective-info').textContent = `${viewer.correctiveCount} 个形态键。切换时暂停在同一帧。打印使用当前预览，下载的 GLB 始终保留校正。`;
+  }
   refreshAudit();
   $('print-tip').hidden = !hasClips;
   $('player').hidden = $('motions').hidden = !hasClips;
@@ -576,6 +585,17 @@ for (const [id, action] of Object.entries({
   'approve-model': 'approve-model', 'rig-start': 'rig', 'animation-start': 'animate', resume: 'resume',
 })) $(id).addEventListener('click', () => { if (!busy() && job) void submit(`/api/jobs/${job.id}/${action}`); });
 $('clips').addEventListener('change', (event) => setClip(Number(event.target.value), true));
+$('corrective-toggle').addEventListener('change', event => {
+  if (!viewer?.action || !viewer.correctiveCount) return;
+  const clip = viewer.sourceClip;
+  const time = viewer.action.time;
+  viewer.correctives = event.target.checked;
+  viewer.select(clip, false);
+  viewer.seek(clip.duration ? time / clip.duration : 0);
+  status($('inspect-info'));
+  refreshAudit();
+  updatePlayback();
+});
 $('play-toggle').addEventListener('click', () => { viewer.playing = !viewer.playing; updatePlayback(); });
 $('timeline').addEventListener('input', (event) => {
   viewer.seek(Number(event.target.value) / 1000);

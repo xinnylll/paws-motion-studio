@@ -103,6 +103,7 @@ function present(job) {
     id: job.id, kind: job.kind, clipCount: job.clipCount, triangles: job.triangles,
     stage: interruptedReview ? 'rig_ready' : restart ? 'failed' : job.stage, progress: job.progress,
     joints: job.joints, weights: job.weights, draftWeights: job.draftWeights, review: job.review, approvedDraft: job.approvedDraft,
+    correctives: job.correctives,
     skinReviewed: Boolean(job.skinReviewed),
     reviewRound: job.reviewRound, reviewLimit: job.reviewLimit, passes: job.passes,
     refinedUrl: job.revision ? `/api/jobs/${job.id}/${job.revision}.glb` : null,
@@ -267,6 +268,16 @@ async function runBlender(job, phase, source, output, stem = 'rigged') {
     if (!glb.meshes?.length || (phase !== 'source' && !glb.skins?.length)) throw new Error('Model or skeleton missing');
     if (phase === 'animate' && (!expectedClips || glb.animations?.length !== expectedClips)) {
       throw new Error('Animation clips missing');
+    }
+    if (phase === 'animate') {
+      const path = join(folder, 'export.correctives.json');
+      const report = JSON.parse(await readFile(path, 'utf8'));
+      if (report.count && glb.animations.some(clip => !report.clips[clip.name] ||
+          !clip.channels.some(channel => channel.target.path === 'weights'))) {
+        throw new Error('Corrective animation missing');
+      }
+      await rename(path, join(folder, 'animated.correctives.json'));
+      job.correctives = report;
     }
     if (binding) await rename(temporaryBlend, join(folder, stem + '.blend'));
     await rename(temporary, output);

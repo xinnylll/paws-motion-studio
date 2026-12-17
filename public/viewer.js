@@ -120,7 +120,13 @@ export class DogViewer {
     this.scene.add(this.root);
     this.shadow.visible = true;
     let skin;
-    this.root.traverse((obj) => { if (obj.isSkinnedMesh) { obj.frustumCulled = false; skin = obj; } });
+    this.root.traverse((obj) => {
+      if (!obj.isSkinnedMesh) return;
+      obj.frustumCulled = false;
+      skin = obj;
+      const names = Object.keys(obj.morphTargetDictionary || {});
+      this.correctiveCount = Math.max(this.correctiveCount, names.filter(n => n.startsWith('PAWS_')).length);
+    });
     this.skeleton = skin ? new THREE.SkeletonHelper(this.root) : null;
     if (this.skeleton) {
       this.skeleton.material.depthTest = false;
@@ -161,6 +167,10 @@ export class DogViewer {
       this.skeleton.dispose();
     }
     this.root = this.skeleton = this.mixer = this.action = null;
+    this.sourceClip = null;
+    this.correctiveCount = 0;
+    this.correctives = true;
+    this.plainClips = new WeakMap();
     this.clips = [];
     this.playing = false;
     this.modelHeight = undefined;
@@ -185,7 +195,12 @@ export class DogViewer {
 
   select(clip, play) {
     this.mixer.stopAllAction();
-    this.action = this.mixer.clipAction(clip);
+    this.sourceClip = clip;
+    if (!this.correctives && !this.plainClips.has(clip)) {
+      const tracks = clip.tracks.filter(t => !t.name.endsWith('.morphTargetInfluences'));
+      this.plainClips.set(clip, new THREE.AnimationClip(clip.name, clip.duration, tracks));
+    }
+    this.action = this.mixer.clipAction(this.correctives ? clip : this.plainClips.get(clip));
     const times = new Set([0, clip.duration]);
     for (const track of clip.tracks) for (const time of track.times) times.add(time);
     this.frames = [...times].sort((a, b) => a - b);

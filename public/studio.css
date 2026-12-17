@@ -108,6 +108,9 @@ h2 { font: 750 1.22rem/1.35 var(--display); letter-spacing: -.01em; }
 .round-picker select, #inspect-clip { padding: 9px 12px; color: var(--text); border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); }
 #motion-check { padding: 14px; border-radius: 14px; background: var(--paper); border: 1px solid var(--line); margin-bottom: 16px; }
 #motion-check h3 { font-size: .96rem; }
+#corrective-panel { margin: 0 0 16px; }
+#corrective-panel label { display: flex; gap: 8px; align-items: center; cursor: pointer; font-weight: 600; }
+#corrective-toggle { width: 18px; height: 18px; margin: 0; accent-color: var(--accent-deep); }
 #inspect-clip, #copy-job { width: 100%; }
 #inspect-clip { font-size: .85rem; background: var(--card); }
 #inspect-info { margin-bottom: 0; }

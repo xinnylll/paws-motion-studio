@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skin import repaint
 from skin_review import evaluate
 from topology import refine_surface
+from correctives import build as build_correctives
 
 
 def progress(stage, value):
@@ -253,11 +254,18 @@ def main(weight_editor=None):
     if stage == 'animate' and not mesh.get('paws_surface_skin'):
         repaint(addon.core, rig, mesh, settings.max_influences)
     actions = retarget(addon, context, settings, rig, mesh, library)
+    progress('animating', 77)
+    report = build_correctives(addon, rig, mesh, actions, settings.ground_contact)
+    Path(output).with_suffix('.correctives.json').write_text(json.dumps(report), encoding='utf8')
     progress('animating', 82)
     export_glb(context, [rig, mesh], output, animated=True)
     if len(options) > 1:
         walk = next((action for action in actions if action['qar_clip'] == 'Walk_F_IP'), actions[0])
         addon.anim.play(context, rig, walk)
+        if report['count']:
+            key_action = next(a for a in bpy.data.actions if a.get('paws_clip') == walk['qar_clip'])
+            addon.anim.assign(mesh.data.shape_keys, key_action)
+            context.scene.frame_set(1)
         rig.show_in_front = False
         addon.core.activate(context, mesh)
         save_blend(options[1])
