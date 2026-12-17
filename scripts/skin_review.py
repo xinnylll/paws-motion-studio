@@ -8,23 +8,23 @@ import numpy as np
 from skin import ramp
 
 
-CLIPS = ('Walk_F_IP', 'Run_F_IP', 'Sitting_loop_1', 'Drink_loop', 'Lie_Sleep_loop', 'Scratching')
-SAMPLES = 5
+SAMPLES = 7
 
 
 def pose_matrices(addon, context, rig, mesh, library, names):
-    clips = [name for name in addon.anim.library_clips(library) if addon.anim.clip_label(name) in CLIPS]
+    clips = addon.anim.library_clips(library)
     if not clips:
         raise ValueError('No matching review poses')
     actions = addon.anim.apply_library(context, rig, mesh, library, clips, False)
     inverses = [rig.data.bones[name].matrix_local.inverted() for name in names]
-    labels, matrices = [], []
+    labels, matrices, offsets = [], [], []
     try:
         for action in actions:
             addon.anim.play(context, rig, action)
             start, end = action.frame_range
-            for frame in np.linspace(start, end, SAMPLES, endpoint=False):
-                context.scene.frame_set(round(frame))
+            for frame in sorted(set(np.linspace(start, end, SAMPLES).round().astype(int).tolist())):
+                context.scene.frame_set(frame)
+                offsets.append(frame - int(start))
                 matrices.append([np.array(rig.pose.bones[n].matrix @ inv)[:3] for n, inv in zip(names, inverses)])
                 labels.append(action['qar_clip'])
     finally:
@@ -34,7 +34,7 @@ def pose_matrices(addon, context, rig, mesh, library, names):
         for action in actions:
             bpy.data.actions.remove(action)
         context.view_layer.update()
-    return labels, np.array(matrices)
+    return labels, np.array(matrices), offsets
 
 
 def skin_positions(points, weights, matrices):
@@ -55,8 +55,7 @@ def strain(poses, edges, rest):
     return np.abs(length - rest) / np.maximum(rest, .008)
 
 
-def hotspots(errors, edges, points, weights, names, labels):
-    peaks = errors.max(axis=0)
+def hotspots(peaks, peak_indices, edges, points, weights, names, labels):
     result = []
     for edge in np.argsort(-peaks):
         a, b = edges[edge]
@@ -68,7 +67,7 @@ def hotspots(errors, edges, points, weights, names, labels):
         if len(influences) < 2:
             continue
         result.append({'id': len(result), 'center': center.round(4).tolist(), 'weights': influences,
-                       'pose': labels[errors[:, edge].argmax()], 'strain': round(float(peaks[edge]), 3)})
+                       'pose': labels[peak_indices[edge]], 'strain': round(float(peaks[edge]), 3)})
         if len(result) == 16:
             break
     return result
@@ -143,7 +142,71 @@ def apply_edits(points, weights, matrices, poses, edges, rest, errors, names, ed
     return accepted
 
 
-def evaluate(addon, context, rig, mesh, library, folder, stem, edits):
+def face_area(poses, triangles):
+    a, b, c = triangles.T
+    return np.linalg.norm(np.cross(poses[:, b] - poses[:, a], poses[:, c] - poses[:, a]), axis=2)
+
+
+def audit(points, weights, matrices, labels, offsets, edges, rest, triangles, area):
+    """Bound peak memory independently of the number of actions in the library."""
+    peaks = np.zeros(len(edges))
+    at = np.zeros(len(edges), dtype=int)
+    batch = max(1, min(32, 240000 // max(len(triangles), len(edges))))
+    scores, collapses = [], []
+    for start in range(0, len(labels), batch):
+        posed = skin_positions(points, weights, matrices[start:start + batch])
+        errors = strain(posed, edges, rest)
+        if not np.isfinite(errors).all():
+            raise ValueError('Non-finite skin deformation')
+        scores.extend(np.mean(np.square(errors), axis=1).tolist())
+        collapsed = (area > 1e-7) & (face_area(posed, triangles) < .25 * area)
+        collapses.extend(collapsed.sum(axis=1).tolist())
+        local = errors.max(axis=0)
+        higher = local > peaks
+        at[higher] = start + errors.argmax(axis=0)[higher]
+        peaks[higher] = local[higher]
+    by_clip = {}
+    for i, name in enumerate(labels):
+        by_clip.setdefault(name, []).append(i)
+    clips = []
+    for name, ids in by_clip.items():
+        worst = max(ids, key=scores.__getitem__)
+        clips.append({'name': name, 'frame': offsets[worst], 'index': worst,
+                      'loss': float(np.mean([scores[i] for i in ids])),
+                      'worstLoss': scores[worst], 'collapsed': max(collapses[i] for i in ids)})
+    clips.sort(key=lambda c: -c['worstLoss'])
+    return {'loss': float(np.mean(scores)), 'peak': float(peaks.max()), 'collapsed': sum(collapses),
+            'clips': clips, 'peaks': peaks, 'at': at}
+
+
+def improves(before, after):
+    old = {clip['name']: clip for clip in before['clips']}
+    return (after['loss'] < before['loss'] - 1e-9
+            and after['peak'] <= before['peak'] * 1.025 + .001
+            and after['collapsed'] <= before['collapsed'] * 1.02 + 2
+            and all(c['loss'] <= old[c['name']]['loss'] * 1.03 + 1e-6
+                    and c['worstLoss'] <= old[c['name']]['worstLoss'] * 1.05 + 1e-6
+                    for c in after['clips']))
+
+
+def local_targets(zones):
+    # Try both directions. The constrained solver chooses vertices and step size.
+    for index, zone in enumerate(zones[:8]):
+        pair = sorted(zone['weights'], key=lambda name: -max(zone['weights'][name]))[:2]
+        for a, b in (pair, pair[::-1]):
+            yield {'zone': index, 'source': a, 'target': b, 'center': zone['center'],
+                   'radius': .115, 'fraction': .22}
+
+
+def intersections(pose, triangles, welded):
+    # Count non-adjacent surface crossings. Touching fur can also trigger this diagnostic.
+    from mathutils.bvhtree import BVHTree
+    tree = BVHTree.FromPolygons(pose.tolist(), triangles.tolist(), all_triangles=True)
+    corners = welded[triangles]
+    return sum(1 for i, j in tree.overlap(tree) if i < j and not np.isin(corners[i], corners[j]).any())
+
+
+def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False):
     height = rig['qar_height']
     transform = rig.matrix_world.inverted() @ mesh.matrix_world
     points = np.array([tuple(transform @ v.co) for v in mesh.data.vertices]) / height
@@ -157,27 +220,60 @@ def evaluate(addon, context, rig, mesh, library, folder, stem, edits):
         for group in vertex.groups:
             if group.group in lookup:
                 weights[vertex.index, lookup[group.group]] = group.weight
-    labels, matrices = pose_matrices(addon, context, rig, mesh, library, names)
+    labels, matrices, offsets = pose_matrices(addon, context, rig, mesh, library, names)
     matrices[:, :, :, 3] /= height
-    poses = skin_positions(points, weights, matrices)
-    errors = strain(poses, edges, rest)
-    if not np.isfinite(errors).all():
-        raise ValueError('Non-finite skin deformation')
-    initial = float(np.mean(errors ** 2))
+    mesh.data.calc_loop_triangles()
+    triangles = np.array([tuple(t.vertices) for t in mesh.data.loop_triangles], dtype=int)
+    area = face_area(points[None], triangles)[0]
+
+    def inspect(values):
+        return audit(points, values, matrices, labels, offsets, edges, rest, triangles, area)
+
+    def zones(result):
+        return hotspots(result['peaks'], result['at'], edges, points, weights, names, labels)
+
+    best = inspect(weights)
+    initial = best['loss']
     original = weights.copy()
-    applied = apply_edits(points, weights, matrices, poses, edges, rest, errors, names, edits)
+    rounds, applied = [], []
+    for step in range(3 if auto else 0):
+        requested = bool(edits) and step == 0
+        plan = edits if requested else list(local_targets(zones(best)))
+        # Fit on difficult poses, validate against every sampled action before committing.
+        limit = max(2, min(12, 400000 // len(points)))
+        ids = [c['index'] for c in best['clips'][:limit]]
+        sample = matrices[ids]
+        poses = skin_positions(points, weights, sample)
+        candidate = weights.copy()
+        transfers = apply_edits(points, candidate, sample, poses, edges, rest,
+                                strain(poses, edges, rest), names, plan)
+        result = inspect(candidate) if transfers else best
+        accepted = improves(best, result)
+        rounds.append({'source': 'api' if requested else 'local', 'accepted': accepted,
+                       'loss': result['loss'], 'transfers': len(transfers)})
+        if not accepted:
+            if requested:
+                continue
+            break
+        gain = (best['loss'] - result['loss']) / max(best['loss'], 1e-9)
+        weights, best = candidate, result
+        applied.extend(transfers)
+        if gain < .0005:
+            break
+
     changes = np.abs(original - weights) > 1e-8
     for vertex, bone in zip(*np.nonzero(changes)):
         groups[bone].add([int(vertex)], float(weights[vertex, bone]), 'REPLACE')
     context.view_layer.update()
-
-    # Send only the rasterized diagnostic views and summaries to the service.
     frames = []
-    for start in range(0, len(labels), SAMPLES):
-        score = (errors[start:start + SAMPLES] ** 2).mean(axis=1)
-        index = start + int(score.argmax())
-        frames.append({'name': labels[index], 'points': poses[index].round(5).tolist()})
+    _, weld = np.unique(points.round(6), axis=0, return_inverse=True)
+    for clip in best['clips'][:6]:
+        index = clip['index']
+        pose = skin_positions(points, weights, matrices[index:index+1])[0]
+        clip['crossings'] = intersections(pose, triangles, weld.ravel())
+        frames.append({'name': clip['name'] + ' +' + str(clip['frame']), 'points': pose.round(5).tolist()})
     (Path(folder) / (stem + '-poses.json')).write_text(json.dumps(frames), encoding='utf8')
-    return {'frames': len(labels), 'initialLoss': initial, 'loss': float(np.mean(errors ** 2)),
-            'changedVertices': int(changes.any(axis=1).sum()), 'applied': applied,
-            'hotspots': hotspots(errors, edges, points, weights, names, labels)}
+    return {'version': 2, 'frames': len(labels), 'initialLoss': initial, 'loss': best['loss'],
+            'clips': best['clips'], 'peak': best['peak'], 'collapsed': best['collapsed'],
+            'rounds': rounds, 'changedVertices': int(changes.any(axis=1).sum()), 'applied': applied,
+            'hotspots': zones(best)}

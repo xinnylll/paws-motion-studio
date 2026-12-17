@@ -29,6 +29,7 @@
     <div class="top-inner">
       <h1 class="brand"><span class="brand-mark" aria-hidden="true"><svg><use href="#paw"/></svg></span><span class="brand-text"><small>Signature Work</small><span><b>PAWS</b> Motion Studio</span></span></h1>
       <div class="top-actions">
+        <button id="history-open" class="text-button" type="button">历史模型</button>
         <button id="new-job" class="text-button" type="button" hidden>新建模型</button>
         <button id="settings" class="api-button" type="button"><span id="api-dot" class="dot" aria-hidden="true"></span>API 设置</button>
       </div>
@@ -87,9 +88,17 @@
           </div>
           <p id="review-summary" class="step-copy" role="status" hidden></p>
           <p id="weights" class="job-message" hidden></p>
+          <p id="pass-report" class="review-note" hidden></p>
           <div id="adjustments" hidden>
+            <label class="round-picker">AI 校正上限
+              <select id="review-rounds">
+                <option value="1">1 轮</option>
+                <option value="2">2 轮</option>
+                <option value="3">3 轮</option>
+              </select>
+            </label>
             <button id="refine" class="outline-button" type="button">AI 自动校正蒙皮与骨架</button>
-            <p class="review-note">将骨架图、动作预览和局部权重数据发送至 168hours，按 API 用量计费。Blender 会自动调整权重并复测。</p>
+            <p class="review-note">每轮向 168hours 发送骨架图、动作预览和局部权重数据，调用一次付费 API。收益过小或复测未通过会提前停止。</p>
             <details id="joint-editor">
               <summary>手动微调关节</summary>
               <form id="joint-form">
@@ -110,7 +119,15 @@
           <p class="eyebrow">Step 03</p>
           <h2 id="animation-title">套用动作</h2>
           <p id="animation-copy" class="step-copy"></p>
+          <div id="motion-check" hidden>
+            <h3>动作检查</h3>
+            <p class="review-note">按采样中变形程度从高到低排列。选择动作可定位到需要检查的一帧。</p>
+            <label class="sr-only" for="inspect-clip">选择要检查的动作</label>
+            <select id="inspect-clip"></select>
+            <p id="inspect-info" class="review-note" role="status"></p>
+          </div>
           <p id="print-tip" class="review-note" hidden>拖动时间轴暂停，用播放键两侧的按钮逐帧微调。点「3D 打印」可导出当前姿势的 STL 或 3MF。</p>
+          <button id="copy-job" class="outline-button" type="button" hidden>从原模型重新绑骨</button>
           <button id="animation-start" class="primary" type="button" hidden>套用动作</button>
         </section>
         <div id="job-feedback" class="job-feedback" hidden>
@@ -154,6 +171,11 @@
     </div>
   </main>
 
+  <dialog id="history-dialog" aria-labelledby="history-title">
+    <header class="dialog-heading"><h2 id="history-title">历史模型</h2><button id="history-close" class="icon-button" type="button" aria-label="关闭历史模型"><svg><use href="#x"/></svg></button></header>
+    <p class="review-note">保存在这台电脑上的任务。重新绑骨会创建副本。</p>
+    <div id="history-list"></div>
+  </dialog>
   <dialog id="print-dialog" aria-labelledby="print-title">
     <header class="dialog-heading"><h2 id="print-title">3D 打印</h2><button id="print-close" type="button" class="icon-button" aria-label="关闭打印预览"><svg><use href="#x"/></svg></button></header>
     <div class="print-meta"><span id="pose-name"></span><span id="print-size" hidden></span></div>

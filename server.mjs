@@ -3,13 +3,14 @@ import multer from 'multer';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectGlb } from './scripts/glb.mjs';
+import { improvesMotion } from './scripts/quality.mjs';
 import { loadKey, saveKey } from './scripts/tripo-key.mjs';
 import { requestReview, reviewModel, ReviewError, validateMoves } from './scripts/review.mjs';
 
@@ -103,6 +104,7 @@ function present(job) {
     stage: interruptedReview ? 'rig_ready' : restart ? 'failed' : job.stage, progress: job.progress,
     joints: job.joints, weights: job.weights, draftWeights: job.draftWeights, review: job.review, approvedDraft: job.approvedDraft,
     skinReviewed: Boolean(job.skinReviewed),
+    reviewRound: job.reviewRound, reviewLimit: job.reviewLimit, passes: job.passes,
     refinedUrl: job.revision ? `/api/jobs/${job.id}/${job.revision}.glb` : null,
     failedStage, modelApproved: Boolean(job.modelApproved || job.stage === 'complete'),
     rigApproved: Boolean(job.rigApproved || job.stage === 'complete'),
@@ -288,41 +290,66 @@ async function refine(job, manual) {
   const folder = jobFolder(job.id);
   let stem = job.revision || 'rigged';
   let snapshot = await readRig(folder, stem);
-  await saveJob(job, { progress: 10 });
-  // Old projects contain only static landmarks. Prepare a motion sample before requesting edits.
-  if (!manual && !snapshot.weights.deformation) {
-    const prepared = 'prepared-' + randomUUID();
-    await writeFile(join(folder, prepared + '-moves.json'), JSON.stringify({ moves: [], edits: [] }));
-    await runBlender(job, 'refine', join(folder, stem + '.blend'), join(folder, prepared + '.glb'), prepared);
-    stem = prepared;
-    snapshot = await readRig(folder, stem);
-  }
-  await saveJob(job, { progress: 35 });
-  const review = manual || await requestReview(folder, stem, snapshot, reviewKey);
-  const ready = { stage: 'rig_ready', progress: 100, review };
-  if (!review.moves.length && !review.edits?.length) {
-    if (stem.startsWith('prepared-')) Object.assign(ready, { revision: stem, weights: snapshot.weights });
-    return saveJob(job, ready);
-  }
-  await saveJob(job, { progress: 55 });
-  async function applyPlan(plan) {
-    const revision = 'adjusted-' + randomUUID();
+  const key = reviewKey;
+  async function render(plan, prefix = 'adjusted') {
+    const revision = prefix + '-' + randomUUID();
     await writeFile(join(folder, revision + '-moves.json'), JSON.stringify(plan));
     await runBlender(job, 'refine', join(folder, stem + '.blend'), join(folder, revision + '.glb'), revision);
-    const { weights } = await readRig(folder, revision);
-    if (!manual && weights.deformation.loss > snapshot.weights.deformation.loss + 1e-7) {
-      throw new ReviewError('建议会增加动作中的网格变形，已保留原版。');
+    return { revision, data: await readRig(folder, revision) };
+  }
+  const ready = { stage: 'rig_ready', progress: 100, reviewRound: null };
+  if (manual) {
+    const { revision, data } = await render(manual);
+    return saveJob(job, { ...ready, revision, weights: data.weights, review: manual, passes: [] });
+  }
+  // Re-score older rigs before comparing. Never compare a 6-clip loss to the full library.
+  if (snapshot.weights.deformation?.version !== 2 || !existsSync(join(folder, 'geometry.json'))) {
+    const prepared = await render({ moves: [], edits: [] }, 'prepared');
+    stem = prepared.revision;
+    snapshot = prepared.data;
+  }
+  const passes = [];
+  const limit = job.reviewLimit || 1;
+  for (let attempt = 1; attempt <= limit; attempt++) {
+    await saveJob(job, { reviewRound: attempt, progress: 10, passes });
+    const before = snapshot.weights.deformation;
+    const review = await requestReview(folder, stem, snapshot, key);
+    const pass = { before: before.loss, accepted: false };
+    passes.push(pass);
+    if (!review.moves.length && !review.edits.length) {
+      pass.reason = '没有新建议';
+      break;
     }
-    return { revision, weights, review: plan };
+    await saveJob(job, { progress: 55 });
+    let plan = review;
+    let result;
+    try {
+      result = await render(plan);
+    } catch (error) {
+      if (!review.moves.length || !review.edits.length) throw error;
+    }
+    if (review.moves.length && review.edits.length &&
+        (!result || !improvesMotion(before, result.data.weights.deformation))) {
+      plan = { ...review, moves: [], summary: '保留关节位置，仅调整蒙皮。' };
+      result = await render(plan);
+    }
+    const after = result.data.weights.deformation;
+    pass.after = after.loss;
+    if (!improvesMotion(before, after)) {
+      pass.reason = '未通过动作复测，保留原版';
+      break;
+    }
+    pass.accepted = true;
+    stem = result.revision;
+    snapshot = result.data;
+    // Checkpoint each improvement so timeouts in later rounds keep the best rig.
+    await saveJob(job, { revision: stem, weights: snapshot.weights, review: plan, passes });
+    if ((before.loss - after.loss) / before.loss < .001) break;
   }
-  let result;
-  try {
-    result = await applyPlan(review);
-  } catch (error) {
-    if (manual || !review.moves.length || !review.edits.length) throw error;
-    result = await applyPlan({ ...review, moves: [], summary: '已保留原关节位置，仅复测蒙皮方案。' });
+  if (!passes.some(p => p.accepted) && stem.startsWith('prepared-')) {
+    Object.assign(ready, { revision: stem, weights: snapshot.weights, review: null });
   }
-  await saveJob(job, { ...ready, ...result });
+  await saveJob(job, { ...ready, passes });
 }
 
 async function run(job, phase, files, key, manual) {
@@ -374,7 +401,7 @@ async function run(job, phase, files, key, manual) {
   } catch (error) {
     if (phase === 'refine') {
       const message = error instanceof RequestError || error instanceof ReviewError ? error.message : '校正失败，请检查本地文件。';
-      await saveJob(job, { stage: 'rig_ready', message, progress: 0 });
+      await saveJob(job, { stage: 'rig_ready', message, progress: 0, reviewRound: null });
       return;
     }
     await saveJob(job, {
@@ -527,6 +554,18 @@ app.post('/api/demo', async (_req, res) => {
   res.status(202).json(await createJob('demo'));
 });
 app.get('/api/demo.glb', (_req, res) => res.type('model/gltf-binary').sendFile(demoOutput, { dotfiles: 'allow' }));
+app.get('/api/jobs', async (_req, res) => {
+  const rows = [];
+  for (const id of await readdir(data)) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) continue;
+    const job = await loadJob(id).catch(() => null);
+    if (!job || job.id !== id) continue;
+    const state = present(job);
+    rows.push({ id, kind: job.kind, stage: state.stage, triangles: job.triangles,
+      updated: statSync(join(jobFolder(id), 'job.json')).mtimeMs });
+  }
+  res.json(rows.sort((a, b) => b.updated - a.updated));
+});
 app.get('/api/jobs/:id', async (req, res) => res.json(present(await loadJob(req.params.id))));
 const approvals = {
   'approve-model': { from: 'model_ready', to: 'model_approved', flag: 'modelApproved' },
@@ -538,6 +577,10 @@ app.post('/api/jobs/:id/:action', async (req, res) => {
   checkAvailable();
   const current = present(job);
   const action = req.params.action;
+  if (action === 'copy' && current.sourceUrl && !runningStages.has(current.stage)) {
+    const source = await readFile(join(jobFolder(job.id), 'source.glb'));
+    return res.status(202).json(await createJob('import', [{ buffer: source }]));
+  }
   const approval = Object.hasOwn(approvals, action) ? approvals[action] : null;
   let phase;
   let stage;
@@ -552,7 +595,13 @@ app.post('/api/jobs/:id/:action', async (req, res) => {
       const moves = validateMoves([req.body], job.joints);
       if (!moves.length) throw new RequestError('请先设置关节位移。');
       manual = { moves, summary: '已重新计算蒙皮。' };
-    } else if (!reviewKey) throw new RequestError('请先在 API 设置中填写 168hours Key。');
+    } else {
+      if (!reviewKey) throw new RequestError('请先在 API 设置中填写 168hours Key。');
+      const limit = req.body?.rounds ?? 1;
+      if (![1, 2, 3].includes(limit)) throw new RequestError('请选择 1 至 3 轮校正。');
+      job.reviewLimit = limit;
+      job.passes = [];
+    }
     phase = 'refine';
     stage = 'refining';
   } else if (action === 'rig' && job.stage === 'model_approved' && current.sourceUrl) {

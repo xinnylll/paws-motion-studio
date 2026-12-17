@@ -12,6 +12,7 @@ from mathutils import Vector
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from skin import repaint
 from skin_review import evaluate
+from topology import refine_surface
 
 
 def progress(stage, value):
@@ -74,6 +75,8 @@ def bind_model(addon, context, settings, source, correction=None, weight_editor=
     rig = addon.core.generate(context, source_mesh, settings)
     if correction:
         refine_rest_pose(context, addon, rig, correction)
+    rig['paws_topology'] = json.dumps(refine_surface(rig, source_mesh))
+    context.view_layer.update()
     addon.core.bind(context, source_mesh, rig, settings)
     mesh = settings.bound
     if weight_editor is not None:
@@ -135,10 +138,11 @@ def snapshot(rig, mesh, folder, stem, core, deformation):
             'connectedTo': bone.parent.name if bone.use_connect else None,
         }
     report = core.validate(mesh, rig, anatomy=True)
+    report['topology'] = json.loads(rig.get('paws_topology', 'null'))
     if (report['unweighted'] or report['nonfinite'] or report['max_influences'] > 4
             or report['max_sum_error'] > 1e-5):
         raise ValueError('Invalid skin weights')
-    if stem == 'rigged':
+    if stem == 'rigged' or not (folder / 'geometry.json').exists():
         transform = rig.matrix_world.inverted() @ mesh.matrix_world
         mesh.data.calc_loop_triangles()
         geometry = {
@@ -239,7 +243,8 @@ def main(weight_editor=None):
             repaint(addon.core, rig, mesh, settings.max_influences)
         progress('rigging' if stage == 'rig' else 'refining', 85)
         folder = Path(output).parent
-        deformation = evaluate(addon, context, rig, mesh, library, folder, options[1], edits)
+        deformation = evaluate(addon, context, rig, mesh, library, folder, options[1], edits,
+                               auto=stage == 'rig' or bool(edits))
         snapshot(rig, mesh, folder, options[1], addon.core, deformation)
         export_glb(context, [rig, mesh], output)
         save_blend(options[0])

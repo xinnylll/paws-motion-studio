@@ -16,7 +16,7 @@ const processingText = {
   refining: '正在分析动作变形并调整蒙皮',
 };
 const jobKey = 'paws-motion-current-job';
-const linkedJob = new URLSearchParams(location.search).get('job');
+let linkedJob = new URLSearchParams(location.search).get('job');
 let mode = 'single';
 let step = 'model';
 let viewer;
@@ -65,7 +65,7 @@ function updateButtons() {
   $('generate').disabled = busy() || !ready || !config.ready;
   $('demo').disabled = busy() || !config.demoSourceReady;
   $('import-glb').disabled = busy() || !config.ready;
-  for (const id of ['refine', 'adjust', 'draft', 'adjusted']) $(id).disabled = busy();
+  for (const id of ['refine', 'adjust', 'draft', 'adjusted', 'review-rounds', 'copy-job', 'history-open']) $(id).disabled = busy();
   $('refine').textContent = config.reviewConfigured ? 'AI 自动校正蒙皮与骨架' : '设置 168hours Key';
   $('new-job').disabled = busy();
   for (const id of ['approve-model', 'approve-rig', 'resume']) $(id).disabled = busy();
@@ -207,6 +207,15 @@ function skinSummary(weights) {
   const check = weights?.deformation;
   if (!check) return '';
   const count = check.changedVertices.toLocaleString();
+  if (check.version === 2) {
+    const topology = weights.topology;
+    const mesh = topology?.added ? `关节处新增 ${topology.added.toLocaleString()} 个顶点。` : '';
+    const fit = topology?.profile.fit === 'legacy' ? '未完整识别四肢，请人工检查关节。' : '';
+    const tested = `已抽查 ${check.clips.length} 个动作，共 ${check.frames} 帧。`;
+    const gain = 100 * (check.initialLoss - check.loss) / Math.max(1e-12, check.initialLoss);
+    return mesh + fit + tested + (check.changedVertices
+      ? `本次调整 ${count} 个顶点，采样变形误差下降 ${gain.toFixed(1)}%。` : '');
+  }
   return check.changedVertices
     ? `已调整 ${count} 个顶点的蒙皮权重，复测 ${check.frames} 帧。`
     : `已检查 ${check.frames} 帧。`;
@@ -227,6 +236,11 @@ function drawRig() {
   const decision = review?.edits && !job.weights.deformation?.changedVertices ? '本次未采用新的权重调整。' : '';
   status($('review-summary'), review && !draftSelected ? detail + decision + review.summary : '');
   const weights = draftSelected ? job?.draftWeights : job?.weights;
+  const passes = job?.passes || [];
+  const passReport = passes.map((pass, i) => pass.accepted
+    ? `第 ${i + 1} 轮误差下降 ${(100 * (pass.before - pass.after) / pass.before).toFixed(1)}%`
+    : `第 ${i + 1} 轮${pass.reason}`);
+  status($('pass-report'), draftSelected ? '' : passReport.join('。'));
   status($('weights'), weights ? `${skinSummary(weights)}网格共 ${weights.vertices.toLocaleString()} 个顶点，未绑定 ${weights.unweighted} 个。` : '');
   if (job?.joints && $('joint').dataset.job !== job.id) {
     $('joint').replaceChildren(...job.joints.map(name => new Option(jointLabel(name), name)));
@@ -260,6 +274,7 @@ function drawSteps() {
   $('rig-start').hidden = job?.stage !== 'model_approved';
   drawRig();
   $('animation-start').hidden = job?.stage !== 'rig_approved';
+  $('copy-job').hidden = job?.stage !== 'complete' || !job.sourceUrl;
   $('rig-copy').textContent = job?.rigApproved ? `动作使用已确认的${job.refinedUrl && !job.approvedDraft ? '校正版' : '插件初稿'}。` :
     job?.riggedUrl ? '检查耳根、尾根和四肢。确认当前版本后再套用动作。'
     : job?.stage === 'complete' ? '此任务已有动作结果，可在第三步查看。' : '模型已确认，可以生成骨架和蒙皮。';
@@ -268,6 +283,8 @@ function drawSteps() {
     : '骨架已确认。可以套用 Beagle 动作库。';
   $('resume').hidden = !job?.canResume || Boolean(job?.reviewedUrl);
   let message = running ? processingText[job.stage] : job?.message;
+  if (job?.stage === 'refining' && job.reviewRound) message = `AI 校正第 ${job.reviewRound} / ${job.reviewLimit} 轮`;
+  if (job?.stage === 'rigging' && job.progress >= 85) message = '正在复测动作库并优化权重';
   if (job?.kind === 'demo' && job.stage === 'generating') message = '正在载入示例模型';
   if (job?.kind === 'import' && running && job.stage === 'uploading') message = '正在检查 GLB 网格';
   if (running && job.progress > 0) message += ` ${job.progress}%`;
@@ -277,7 +294,30 @@ function drawSteps() {
 }
 
 function readableClip(name) {
-  return featured.get(name) || name.replace(/_/g, ' ');
+  return featured.get(name) || (name === 'Scratching' ? '抓痒' : name.replace(/_/g, ' '));
+}
+
+function refreshAudit() {
+  const report = (job?.approvedDraft ? job.draftWeights : job?.weights)?.deformation;
+  const rows = report?.clips || [];
+  const select = $('inspect-clip');
+  $('motion-check').hidden = step !== 'animation' || !rows.length || !viewer?.clips.length ||
+    currentAsset?.demo || Boolean(job?.reviewedUrl && !job.skinReviewed);
+  if ($('motion-check').hidden) return;
+  const options = rows.map((clip, i) => new Option(
+    `${i + 1}. ${readableClip(clip.name)} · ${(clip.frame / 24).toFixed(2)} s`, String(i)));
+  select.replaceChildren(new Option('定位变形较大的帧…', ''), ...options);
+  select.onchange = () => {
+    const row = rows[select.value];
+    if (!row) return status($('inspect-info'));
+    const id = viewer.clips.findIndex(clip => clip.name === row.name);
+    if (id < 0) return status($('inspect-info'), '没有找到对应动作。', true);
+    setClip(id);
+    viewer.seek(row.frame / 24 / viewer.clips[id].duration);
+    select.value = String(rows.indexOf(row));
+    const crossing = row.crossings == null ? '' : `定位帧有 ${row.crossings} 对三角面可能相交，接触也可能被计入。`;
+    status($('inspect-info'), `该动作单帧最多有 ${row.collapsed} 个三角面缩至原面积的四分之一以下。${crossing}`);
+  };
 }
 
 function updatePlayback() {
@@ -290,6 +330,8 @@ function setClip(index, play = false) {
   const clip = viewer.clips[index];
   if (!clip) return;
   viewer.select(clip, play);
+  $('inspect-clip').value = '';
+  status($('inspect-info'));
   $('clips').value = String(index);
   for (const button of $('quick-clips').children) button.setAttribute('aria-pressed', String(Number(button.value) === index));
   updatePlayback();
@@ -313,6 +355,7 @@ function refreshClips() {
     $('quick-clips').append(button);
   }
   const hasClips = clips.length > 0;
+  refreshAudit();
   $('print-tip').hidden = !hasClips;
   $('player').hidden = $('motions').hidden = !hasClips;
   $('clip-count').textContent = hasClips ? `${clips.length} 个动作` : '';
@@ -392,7 +435,13 @@ function showJob(next, navigate = false) {
   if (job?.id !== next.id || next.refinedUrl !== job?.refinedUrl || navigate) draftSelected = Boolean(next.approvedDraft);
   if (navigate || job?.id !== next.id) step = preferredStep(next);
   job = next;
-  if (next.id !== linkedJob) localStorage.setItem(jobKey, next.id);
+  if (next.id !== linkedJob) {
+    localStorage.setItem(jobKey, next.id);
+    if (linkedJob) {
+      linkedJob = next.id;
+      history.replaceState(null, '', '?job=' + next.id);
+    }
+  }
   drawSteps();
   previewStep();
 }
@@ -457,7 +506,8 @@ $('glb-file').addEventListener('change', () => {
 });
 $('refine').addEventListener('click', () => {
   if (!config.reviewConfigured) return openSettings('review');
-  if (!busy()) void submit(`/api/jobs/${job.id}/refine`);
+  if (!busy()) void submit(`/api/jobs/${job.id}/refine`, JSON.stringify({ rounds: Number($('review-rounds').value) }),
+    { 'Content-Type': 'application/json' });
 });
 $('joint-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -482,11 +532,41 @@ $('steps').addEventListener('click', (event) => {
   drawSteps();
   previewStep();
 });
+$('history-close').addEventListener('click', () => $('history-dialog').close());
+$('history-open').addEventListener('click', async () => {
+  const list = $('history-list');
+  list.textContent = '正在读取本机任务…';
+  $('history-dialog').showModal();
+  try {
+    const rows = await api('/api/jobs');
+    const stages = { complete: '已完成', model_ready: '待确认模型', model_approved: '待绑骨',
+      rig_ready: '待确认蒙皮', rig_approved: '待套用动作', failed: '未完成' };
+    list.replaceChildren(...rows.map(row => {
+      const link = document.createElement('a');
+      link.href = '?job=' + encodeURIComponent(row.id);
+      if (row.id === job?.id) link.setAttribute('aria-current', 'page');
+      const title = document.createElement('div');
+      title.textContent = ({ photo: '照片生成', demo: '示例犬', import: '导入模型' }[row.kind] || '模型') + ' · ' + row.id.slice(0, 6);
+      const details = document.createElement('small');
+      details.textContent = new Date(row.updated).toLocaleString('zh-CN') + (row.triangles ? ` · ${row.triangles.toLocaleString()} 面` : '');
+      title.append(details);
+      const state = document.createElement('span');
+      state.textContent = stages[row.stage] || '处理中';
+      link.append(title, state);
+      return link;
+    }));
+    if (!rows.length) list.textContent = '暂无历史模型。';
+  } catch (error) { list.textContent = error.message; }
+});
+$('copy-job').addEventListener('click', () => {
+  if (!busy()) void submit(`/api/jobs/${job.id}/copy`);
+});
 $('new-job').addEventListener('click', () => {
   if (busy()) return;
   clearTimeout(timer);
-  if (linkedJob && job?.id === linkedJob) history.replaceState(null, '', location.pathname);
-  else localStorage.removeItem(jobKey);
+  if (linkedJob) history.replaceState(null, '', location.pathname);
+  linkedJob = null;
+  localStorage.removeItem(jobKey);
   job = null;
   step = 'model';
   drawSteps();

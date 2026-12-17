@@ -17,7 +17,7 @@ def chain_weights(weights, names, centers, coordinate):
     weights[names[-1]] = remaining
 
 
-def paint(points, heads, leg_sides=None):
+def paint(points, heads, leg_sides=None, scale=1.):
     x, y, z = points.T
     front = (heads['c_thigh_b_dupli_001.l'] + heads['c_thigh_b_dupli_001.r']) / 2
     rear = (heads['c_thigh_b.l'] + heads['c_thigh_b.r']) / 2
@@ -41,7 +41,7 @@ def paint(points, heads, leg_sides=None):
             limb_length = hip[2]
             outer = ramp(0, abs(hip[0]) * 1.3, sign * x)
             upper = limb_length * (.88 + .26 * outer)
-            lower = limb_length * (.47 + .16 * outer)
+            lower = limb_length * (.47 + .16 * outer) * np.clip(scale ** .5, .8, 1.1)
             limb = 1 - ramp(0, 1, (z - lower) / (upper - lower))
             own_side = (sign * x > 0).astype(float)
             if leg_sides is not None:
@@ -54,10 +54,10 @@ def paint(points, heads, leg_sides=None):
             parts = {}
             levels = [hip[2], knee[2], ankle[2], paw[2]]
             centers = [-.5 * (a + b) for a, b in zip(levels, levels[1:])] + [-paw[2] * .45]
-            centers[0] += .025
-            centers[1] += .02
+            centers[0] += .025 * scale
+            centers[1] += .02 * scale
             chain_weights(parts, names[:4], np.maximum.accumulate(centers), -z)
-            toe = .42 * ramp(.0, max(.035, paw[1] - toes[1]), toes[1] - y)
+            toe = .42 * ramp(.0, max(.035 * scale, paw[1] - toes[1]), toes[1] - y)
             parts[names[4]] = parts[names[3]] * toe
             parts[names[3]] *= 1 - toe
             layer(limb, parts)
@@ -74,9 +74,10 @@ def paint(points, heads, leg_sides=None):
         if base not in heads or tip not in heads:
             continue
         ear = heads[base]
-        outward = ramp(abs(ear[0]) * .95, abs(ear[0]) + .1, sign * x)
+        length = np.clip(np.linalg.norm(heads[tip] - ear), .045, .15)
+        outward = ramp(abs(ear[0]) * .95, abs(ear[0]) + length, sign * x)
         direction = np.sign(heads[tip][2] - ear[2])
-        flap = ramp(-.03, .12, direction * (z - ear[2]))
+        flap = ramp(-.3 * length, 1.2 * length, direction * (z - ear[2]))
         strength = .17 * skull * outward * flap
         parts[base] = strength * .7
         parts[tip] = strength * .3
@@ -89,7 +90,9 @@ def paint(points, heads, leg_sides=None):
         start = max(rear[1], base[1])
         mask = ramp(start, start + .1, y) * ramp(min(base[2], rear[2]) - .04, rear[2] + .07, z)
         parts = {}
-        chain_weights(parts, tail, [0, .09, .16, .24], np.linalg.norm(points - base, axis=1))
+        distances = np.linalg.norm(np.diff([heads[n] for n in tail], axis=0), axis=1)
+        chain_weights(parts, tail, np.r_[0, np.cumsum(np.maximum(distances, .015))],
+                      np.linalg.norm(points - base, axis=1))
         layer(mask, parts)
     return weights
 
@@ -116,6 +119,7 @@ def smooth_surface(points, edges, weights):
 
 def repaint(core, rig, mesh, limit):
     import bpy
+    from topology import proportions
 
     height = float(rig['qar_height'])
     transform = rig.matrix_world.inverted() @ mesh.matrix_world
@@ -128,7 +132,7 @@ def repaint(core, rig, mesh, limit):
         model.learn_sides(local, edges)
         sides = np.array([{'l': 1, 'r': -1, None: 0}[model.leg_side.get(p.to_tuple())] for p in local])
         points = np.array(local) / height
-        parts = paint(points, heads, sides)
+        parts = paint(points, heads, sides, proportions(rig)['legScale'])
         names = list(parts)
         values = smooth_surface(points, edges, np.column_stack(list(parts.values())))
         if not np.isfinite(values).all() or np.any(values < 0):
