@@ -12,7 +12,7 @@ Signature Work 的本地工作台。支持单图和带正面照的多视图。�
 
 在「API 设置」的「Tripo · 建模」中连接 Tripo API Key。在 Windows 上，验证通过后，工作台用 Windows 数据保护功能加密密钥，将密文保存在 `.data/tripo-key.dpapi`。同一台电脑上的同一 Windows 用户启动工作台时会自动读取。也可以在启动前设置 `TRIPO_API_KEY`，工作台在没有读到已保存密钥时会使用它。照片在生成时发送给 Tripo，模型结果保存在 `.data`。服务只监听本机地址。生成请求会使用 Tripo 账户额度。[Tripo 上传接口](https://developers.tripo3d.com/en/docs/files) · [Tripo 图片生成接口](https://developers.tripo3d.com/en/docs/generation-image-to-model/standard) · [Tripo 多视图接口](https://developers.tripo3d.com/en/docs/generation-multiview-to-model/standard)
 
-在「API 设置」的「168hours · 校正」中保存 168hours API Key。Windows 加密文件为 `.data/168hours-key.dpapi`，也可使用环境变量 `PAWS_168HOURS_KEY`。点击「AI 自动校正蒙皮与骨架」时，工作台通过 `https://www.168hours.top:20004/v1/chat/completions` 调用 `codex-auto-review`，提交四视图骨架叠图、关节坐标、动作采样图、局部顶点权重及变形统计，按服务商规则计费。本机生成叠图需要 Python 和 Pillow。
+在「API 设置」的「168hours · 校正」中保存 168hours API Key。Windows 加密文件为 `.data/168hours-key.dpapi`，也可使用环境变量 `PAWS_168HOURS_KEY`。点击「AI 自动校正蒙皮与骨架」时，工作台通过 `https://www.168hours.top:20004/v1/chat/completions` 调用 `6.2sol`，提交四视图骨架叠图、关节坐标、动作采样图、局部顶点权重及变形统计，按服务商规则计费。本机生成叠图需要 Python 和 Pillow。
 
 ## 蒙皮优化与动作检查
 
