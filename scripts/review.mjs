@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
-export const reviewModel = '6.2sol';
+export const reviewModel = 'gpt-6.2-sol';
 
 export class ReviewError extends Error {}
 
