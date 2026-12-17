@@ -158,6 +158,19 @@ def repaint(core, rig, mesh, limit):
                 groups[name] = groups.get(name, 0.) + amount
             weights.append(core.normalize(groups, limit))
         weights, _ = core.transfer_loose_parts(proxy, local, weights, height, limit)
+        # Transferred accessory weights may be valid at the donor, but not
+        # at the receiving point. Check the same spatial gates used by validate().
+        spatial = core.WeightModel(rig)
+        for i, point in enumerate(local):
+            valid = {name: w for name, w in weights[i].items() if spatial.allowed(point, name) > 1e-6}
+            if len(valid) == len(weights[i]):
+                continue
+            if not valid:
+                donor = max(weights[i], key=weights[i].get)
+                parent = ('head.x' if donor.startswith('c_ear') else
+                          'spine_03.x' if '_dupli_001' in donor else 'root.x')
+                valid = {parent: 1.}
+            weights[i] = core.normalize(valid, limit)
     finally:
         bpy.data.meshes.remove(proxy)
 
