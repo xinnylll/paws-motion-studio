@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fffefa">
+  <meta name="description" content="在 PAWS Motion Studio 里转动贵宾犬、播放 43 个动作、查看蒙皮权重，收藏或导出喜欢的姿势。">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-UIiVg22PC4ABTdJ22WSTrliOLGvfsog+qnGKL+MGxbk='; worker-src 'self' blob:; connect-src 'self' blob: data:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>PAWS Motion Studio · 贵宾犬动作预览</title>
+  <link rel="icon" href="./img/poodle.png">
+  <link rel="preload" href="./fonts/zcool-kuaile.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./desktop.css">
+  <link rel="stylesheet" href="./pages.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+  <script type="module" src="./pages.js"></script>
+</head>
+<body data-step="animation">
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 15V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
+    <symbol id="bone" viewBox="0 0 24 24"><path d="M7.4 20.6a2.8 2.8 0 0 0 3.9-3.5l5.8-5.8a2.8 2.8 0 0 0 3.5-3.9 2.5 2.5 0 0 0-2.1-1.3 2.5 2.5 0 0 0-1.3-2.1 2.8 2.8 0 0 0-3.9 3.5l-5.8 5.8A2.8 2.8 0 0 0 4 17.2a2.5 2.5 0 0 0 2.1 1.3 2.5 2.5 0 0 0 1.3 2.1Z"/></symbol>
+    <symbol id="camera" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="3"/><path d="M8 7l1.5-3h5L16 7"/><circle cx="12" cy="13.5" r="3.5"/></symbol>
+    <symbol id="motion" viewBox="0 0 24 24"><ellipse cx="14" cy="15" rx="4" ry="3.4"/><circle cx="9.5" cy="11" r="1.6"/><circle cx="12.5" cy="8" r="1.6"/><circle cx="16.5" cy="8" r="1.6"/><circle cx="19.5" cy="11" r="1.6"/><path d="M2 12h4M3 16h3M2 20h5"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 13 5 5L20 6"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M8 5.8a1 1 0 0 1 1.5-.9l10 6.2a1 1 0 0 1 0 1.8l-10 6.2a1 1 0 0 1-1.5-.9Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="2.7" d="M9 6v12m6-12v12"/></symbol>
+    <symbol id="step-back" viewBox="0 0 24 24"><path d="M5 5v14M18 5 8 12l10 7Z"/></symbol>
+    <symbol id="step-forward" viewBox="0 0 24 24"><path d="M19 5v14M6 5l10 7-10 7Z"/></symbol>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="focus" viewBox="0 0 24 24"><path d="M3 9V4a1 1 0 0 1 1-1h5m6 0h5a1 1 0 0 1 1 1v5m0 6v5a1 1 0 0 1-1 1h-5m-6 0H4a1 1 0 0 1-1-1v-5"/><circle cx="12" cy="12" r="2.5"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="paw" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><ellipse cx="5.6" cy="10.4" rx="2.1" ry="2.6" transform="rotate(-18 5.6 10.4)"/><ellipse cx="9.6" cy="5.9" rx="2.15" ry="2.75" transform="rotate(-6 9.6 5.9)"/><ellipse cx="14.4" cy="5.9" rx="2.15" ry="2.75" transform="rotate(6 14.4 5.9)"/><ellipse cx="18.4" cy="10.4" rx="2.1" ry="2.6" transform="rotate(18 18.4 10.4)"/><path d="M12 11.3c-3.1 0-5.9 3.5-5.9 5.9 0 1.9 1.5 2.8 3.1 2.8 1.2 0 1.8-.55 2.8-.55s1.6.55 2.8.55c1.6 0 3.1-.9 3.1-2.8 0-2.4-2.8-5.9-5.9-5.9Z"/></g></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+    <symbol id="shrink" viewBox="0 0 24 24"><path d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/></symbol>
+    <symbol id="bookmark" viewBox="0 0 24 24"><path d="M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4Z"/></symbol>
+    <symbol id="pencil" viewBox="0 0 24 24"><path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/></symbol>
+    <symbol id="history" viewBox="0 0 24 24"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 .5 5M12 7v5l3.3 2"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="settings-gear" viewBox="0 0 24 24"><path d="m9.8 2.4.6-.4h3.2l.6.4.8 2.1 1.9.8 2.1-.8.7.2 1.8 2.9v.8l-1.6 1.8.1 2.1 1.6 1.9v.7l-1.7 3-.7.3-2.3-.4-1.8 1.1-.7 2.3-.7.6h-3.4l-.7-.6-.7-2.3-1.8-1.1-2.3.4-.7-.3-1.7-3v-.7L4 12.3l.1-2.1-1.6-1.8v-.8l1.8-2.9.7-.2 2.1.8L9 4.5Z"/><circle cx="12" cy="11.9" r="3.45"/></symbol>
+    <symbol id="repeat" viewBox="0 0 24 24"><path d="M17 2.8 20.5 6 17 9.2M3.5 12V10A4 4 0 0 1 7.5 6h13M7 21.2 3.5 18 7 14.8M20.5 12v2a4 4 0 0 1-4 4h-13"/></symbol>
+    <symbol id="album" viewBox="0 0 24 24"><path d="M12 6c-2-1.8-5.5-2.2-10-1.5v14c4.5-.7 8-.3 10 1.5 2-1.8 5.5-2.2 10-1.5v-14C17.5 3.8 14 4.2 12 6Zm0 0v14"/></symbol>
+    <symbol id="zoom-in" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.8"/><path d="M15 15l6 6M7 10h6m-3-3v6"/></symbol>
+    <symbol id="pan" viewBox="0 0 24 24"><path d="M2 12h20M7 7l-5 5 5 5M17 7l5 5-5 5"/></symbol>
+    <symbol id="pin" viewBox="0 0 24 24"><path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/></symbol>
+  </svg>
+  <header class="topbar">
+    <div class="top-inner">
+      <h1 class="brand">
+        <span class="brand-mark" aria-hidden="true"><svg><use href="#paw"/></svg></span>
+        <span class="brand-text"><span class="hand">PAWS</span><small class="hand">motion studio</small></span>
+      </h1>
+      <nav class="workflow" aria-label="查看模型">
+        <ol id="steps">
+          <li><button type="button" data-step="model" disabled><svg class="step-icon" aria-hidden="true"><use href="#cube"/></svg><span class="hand">模型</span></button></li>
+          <li><button type="button" data-step="rig" disabled><svg class="step-icon" aria-hidden="true"><use href="#bone"/></svg><span class="hand">骨架</span></button></li>
+          <li><button type="button" data-step="animation" aria-current="step" disabled><svg class="step-icon" aria-hidden="true"><use href="#motion"/></svg><span class="hand">动作</span></button></li>
+        </ol>
+      </nav>
+      <div class="top-actions">
+        <input id="glb-file" type="file" accept=".glb,model/gltf-binary" hidden>
+        <button id="demo" type="button" class="pill-button" hidden><svg aria-hidden="true"><use href="#paw"/></svg>贵宾犬示例</button>
+        <button id="import-glb" type="button" class="pill-button" disabled><svg aria-hidden="true"><use href="#upload"/></svg>打开 GLB</button>
+        <a class="pill-button" href="https://github.com/xinnylll/paws-motion-studio" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="workspace">
+      <div class="inspector">
+        <aside class="inputs card">
+          <section id="model-panel" aria-labelledby="model-title" hidden>
+            <img class="panel-art" src="./img/polaroid.png" alt="" width="547" height="375">
+            <h2 class="hand marker" id="model-title">模型信息</h2>
+            <dl class="measurements" id="mesh-fields"></dl>
+            <p class="step-copy">拖动模型旋转，滚轮缩放。用右上角的取景框回到默认视角。</p>
+            <button id="open-another" class="outline-button" type="button">打开另一个 GLB</button>
+            <p class="review-note">也可以把 GLB 拖到窗口中。请使用内嵌贴图的单文件模型，最大 150 MB。</p>
+          </section>
+          <section id="rig-panel" aria-labelledby="rig-title" hidden>
+            <img class="panel-art" src="./img/poodle.png" alt="" width="580" height="411">
+            <h2 class="hand marker" id="rig-title">骨架与蒙皮</h2>
+            <dl class="measurements" id="rig-fields"></dl>
+            <label for="bone-choice" class="field-title">查看关节</label>
+            <select class="paper-select" id="bone-choice"></select>
+            <label class="check-label" id="show-weights-label"><input type="checkbox" id="show-weights">显示蒙皮权重</label>
+            <p class="review-note">颜色从蓝到红，代表这根骨骼对网格的影响从弱到强。切回「动作」可继续看它在运动中的变化。</p>
+          </section>
+          <section id="animation-panel" aria-labelledby="animation-title">
+            <img class="panel-art" src="./img/sleep-ink.png" alt="" width="618" height="265">
+            <h2 id="animation-title" class="hand marker">动作预览</h2>
+            <p id="loading-note" role="status">贵宾犬 · 43 个动作</p>
+            <div id="active-clip" hidden>
+              <div class="clip-line"><strong id="motion-name"></strong><span id="motion-time"></span></div>
+              <div id="corrective-panel" hidden>
+                <label class="check-label"><input id="corrective-toggle" type="checkbox" checked>纠正形态键</label>
+                <span id="corrective-info"></span>
+              </div>
+            </div>
+            <div id="review-panel" hidden>
+              <h3>检查当前帧</h3>
+              <select class="paper-select" id="inspect-metric" aria-label="检查项目">
+                <option value="chest">肩胸挤压</option><option value="collapsed">全身挤压</option>
+                <option value="stretched">过度拉伸</option><option value="chestCrossings">肩胸疑似相交</option>
+                <option value="crossings">全身疑似相交</option>
+              </select>
+              <label class="check-label" id="heat-option"><input type="checkbox" id="show-heat">标出变形位置</label>
+              <div class="frame-readout">
+                <p id="frame-metrics" aria-live="polite" hidden></p>
+                <button class="icon-button" type="button" id="focus-problem" title="放大标记位置" aria-label="放大标记位置" hidden><svg><use href="#zoom-in"/></svg></button>
+              </div>
+              <p class="review-note" id="metric-description"></p>
+            </div>
+            <div id="shortcuts">
+              <h3>播放与选帧</h3>
+              <div><span>播放 / 暂停</span><kbd>空格</kbd></div>
+              <div><span>上一帧 / 下一帧</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+              <p class="review-note">拖到喜欢的一帧，点「存姿势」留在浏览器里，或用「导出姿势」保存网格。</p>
+            </div>
+          </section>
+          <p id="file-message" role="alert" class="job-message error" hidden></p>
+        </aside>
+        <aside class="about">
+          <p>在浏览器中查看 GLB，文件留在你的设备上。</p>
+          <a href="https://github.com/xinnylll/paws-motion-studio#运行" target="_blank" rel="noopener noreferrer">用本地版生成模型、绑骨和校正 ↗</a>
+        </aside>
+      </div>
+      <section class="preview" aria-labelledby="preview-title">
+        <div id="stage" class="stage card">
+          <div id="viewer" class="viewer"></div>
+          
+          <div class="stage-top">
+            <div class="section-heading">
+              <h2 id="preview-title" class="sr-only">3D 预览</h2>
+              <svg class="asset-icon" aria-hidden="true"><use href="#cube"/></svg>
+              <strong id="asset-title" hidden></strong>
+              <span id="asset-name" class="tape hand" hidden></span>
+            </div>
+            <div class="view-tools">
+              <button id="toggle-skeleton" class="icon-button" type="button" aria-pressed="false" aria-label="显示骨架" title="显示骨架" disabled><svg><use href="#bone"/></svg></button>
+              <button id="reset-view" class="icon-button" type="button" aria-label="重置视角" title="重置视角" disabled><svg><use href="#focus"/></svg></button>
+              <button id="fullscreen" class="icon-button" type="button" title="全屏预览" aria-label="全屏预览"><svg><use href="#expand"/></svg></button>
+              <button id="print-pose" class="pill-button" type="button" hidden><svg><use href="#cube"/></svg>导出姿势</button>
+              <a id="download-model" class="pill-button" href="./poodle.glb" download="PAWS-Poodle.glb"><svg><use href="#download"/></svg><span>下载 GLB</span></a>
+            </div>
+          </div>
+          <div class="stage-options" id="stage-options" hidden>
+            <select id="angle" class="paper-select" aria-label="相机视角">
+              <option value="auto">默认视角</option><option value="front">正面</option>
+              <option value="side">侧面</option><option value="back">背面</option>
+            </select>
+            <select id="material" class="paper-select" aria-label="模型显示方式">
+              <option value="texture">贴图</option><option value="wire">线框</option><option value="weights">权重</option>
+            </select>
+            <select class="paper-select" id="weight-bone" aria-label="查看骨骼权重" hidden></select>
+            <span class="weight-scale" hidden>0 <i></i> 1</span>
+          </div>
+          <p id="viewer-message" class="viewer-message hand" role="status">正在加载贵宾犬…</p>
+          <p class="navigation-hint hand">拖动旋转，滚轮缩放</p>
+        </div>
+        <div class="dock card">
+          <div id="player" class="player" hidden>
+            <div class="transport">
+              <button id="prev-frame" class="step-frame" type="button" title="上一帧（←）" aria-label="上一帧"><svg><use href="#step-back"/></svg></button>
+              <button id="play-toggle" class="play-button" type="button" aria-label="播放" title="播放或暂停（空格）" disabled><svg><use href="#play"/></svg></button>
+              <button id="next-frame" class="step-frame" type="button" title="下一帧（→）" aria-label="下一帧"><svg><use href="#step-forward"/></svg></button>
+            </div>
+            <div class="time-track">
+              <div class="strip-art" aria-hidden="true">
+                <div id="ruler"></div>
+                <div class="exposures"><canvas id="filmstrip"></canvas><i class="trim-start"></i><i class="trim-end"></i></div>
+                <div class="playhead"></div>
+                <output id="scrub-time" hidden></output>
+              </div>
+              <label class="sr-only" for="timeline">播放进度</label>
+              <input id="timeline" class="timeline" type="range" min="0" max="1000" value="0" step="1" disabled>
+            </div>
+            <span id="timecode" class="timecode">0.0 / 0.0 s</span>
+          </div>
+          <div id="motions" class="motions" hidden>
+            <div class="motion-heading"><h3 class="hand">动作库</h3><span id="clip-count"></span></div>
+            <div class="motion-controls">
+              <div id="quick-clips" class="quick-clips"></div>
+              <label class="clip-select"><span class="sr-only">全部动作</span><select id="clips" disabled><option value="">全部动作</option></select><svg><use href="#chevron"/></svg></label>
+            </div>
+          </div>
+          <div id="play-options" hidden>
+            <div class="playback-settings">
+              <select class="paper-select" id="speed" aria-label="播放速度">
+                <option value=".25">0.25×</option><option value=".5">0.5×</option>
+                <option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+              </select>
+              <label class="check-label loop-option"><input id="loop" type="checkbox" checked><svg aria-hidden="true"><use href="#repeat"/></svg>循环</label>
+              <div class="range-tools">
+                <button id="range-in" type="button" title="设当前帧为起点">设起点</button>
+                <button id="range-out" type="button" title="设当前帧为终点">设终点</button>
+                <button id="range-clear" type="button" title="清除区间" aria-label="清除播放区间" hidden><svg><use href="#x"/></svg></button>
+              </div>
+              <span id="range-note" role="status" class="sr-only"></span>
+            </div>
+            <div class="pose-tools">
+              <button type="button" id="pose-save" title="收藏当前帧" aria-label="收藏当前帧"><svg><use href="#bookmark"/></svg><span>存姿势</span></button>
+              <button type="button" id="poses-open"><svg aria-hidden="true"><use href="#album"/></svg>姿势册 <span id="pose-count" hidden>0</span></button>
+            </div>
+          </div>
+          <span class="pose-flash" role="status" id="pose-flash" hidden></span>
+        </div></section>
+    </div>
+  </main>
+  <dialog id="poses-dialog" aria-labelledby="poses-title">
+    <header class="dialog-heading"><h2 id="poses-title" class="hand">姿势册</h2>
+      <button id="poses-close" type="button" class="icon-button" aria-label="关闭姿势册"><svg><use href="#x"/></svg></button>
+    </header>
+    <p class="review-note">姿势保存在本浏览器。点缩略图回看，点名称改名。</p>
+    <div id="pose-list"></div>
+    <div id="pose-undo" hidden>已移出姿势册。<button type="button" class="pill-button">撤销</button></div>
+    <p class="review-note" role="status" id="pose-error" hidden></p>
+  </dialog>
+  <dialog id="export-dialog" aria-labelledby="export-heading">
+    <header class="dialog-heading">
+      <h2 class="hand" id="export-heading">导出当前姿势</h2>
+      <button type="button" class="icon-button" id="close-export" aria-label="关闭导出"><svg><use href="#x"/></svg></button>
+    </header>
+    <p id="export-info"></p>
+    <label>最长边 <input id="length-mm" type="number" value="100" min="20" max="500" required> mm</label>
+    <p class="review-note">导出这一帧的原始网格。打印前请在切片软件里检查破面和支撑。自动封孔、底座和刻字请用本地版。</p>
+    <div class="print-actions">
+      <button class="primary hand" id="print-stl" type="button">下载 STL</button>
+      <button class="outline-button" id="print-3mf" type="button">下载 3MF</button>
+    </div>
+    <p id="export-error" role="alert" class="job-message error" hidden></p>
+  </dialog>
+  <noscript>请启用 JavaScript 查看 3D 动作，或直接下载上方的 GLB 文件。</noscript>
+</body>
+</html>
