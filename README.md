@@ -1,5 +1,11 @@
 # PAWS Motion Studio
 
+[打开网页版](https://xinnylll.github.io/paws-motion-studio/) · [下载校正后的贵宾犬 GLB](https://xinnylll.github.io/paws-motion-studio/poodle.glb)
+
+网页版可以直接播放贵宾犬的 43 个动作，检查骨架和蒙皮权重，切换纠正形态键，逐帧查看变形并收藏姿势。也可以打开自己的 GLB 文件，文件只在浏览器中读取。点击「导出姿势」可把当前帧保存为 STL 或 3MF。网页版导出的是原始网格，打印前需要检查破面、相交和支撑。
+
+## 本地工作台
+
 Signature Work 的本地工作台。支持单图和带正面照的多视图。流程分成三步：
 
 1. 用 Tripo 生成带贴图的网格，或导入贴图内嵌、未绑骨、无动画的 GLB（最大 150 MB）。预览并确认模型。
@@ -66,3 +72,9 @@ Blender 在本机应用关节位移，重新计算并检查蒙皮。单次位移
 要更新首页校准示例，将校准后的 GLB 复制到 `.data/demo.glb`。每个任务的原始模型、绑骨预览 `rigged.glb`、可继续编辑的 `rigged.blend` 和各步日志都保存在各自的 `.data` 子目录中。第三步从该 Blender 工程读取已确认的骨架。
 
 人工校准后，从本地发布到对应任务：`node scripts/publish-reviewed.mjs <任务 ID> <校准版 GLB 路径>`。工作台会自动显示校准版，初稿仍保留在任务目录里。
+
+## GitHub Pages
+
+运行 `npm ci`、`node --test` 和 `npm run build:pages` 生成 `dist/`。用静态 HTTP 服务器预览这个目录。页面使用相对路径，支持部署在仓库名对应的子目录下。
+
+线上站点从 `gh-pages` 分支的根目录发布。更新时只将 `dist/` 的内容同步到该分支，保留 `.nojekyll`。主分支保留构建脚本和本地服务。网页使用单独准备的公开样例 `pages/poodle.glb`，构建时会检查内容摘要、动作、骨架与形态键数量。请勿把本机任务目录、照片或密钥复制到发布分支。

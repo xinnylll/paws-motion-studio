@@ -78,7 +78,7 @@ export class DogViewer {
     this.shadow.visible = false;
     this.scene.add(grid, this.shadow);
 
-    const draco = new DRACOLoader().setDecoderPath('/vendor/three/examples/jsm/libs/draco/gltf/');
+    const draco = new DRACOLoader().setDecoderPath(new URL('./vendor/three/examples/jsm/libs/draco/gltf/', import.meta.url).href);
     this.loader = new GLTFLoader().setDRACOLoader(draco).setMeshoptDecoder(MeshoptDecoder);
     this.clips = [];
     this.lastTime = performance.now();
@@ -302,9 +302,9 @@ export class DogViewer {
     this.homeCamera = this.camera.clone();
   }
 
-  async load(url) {
+  async load(url, onProgress) {
     const request = ++this.requestId;
-    const gltf = await this.loader.loadAsync(url);
+    const gltf = await this.loader.loadAsync(url, onProgress);
     if (request !== this.requestId) {
       this.disposeModel(gltf.scene);
       return false;

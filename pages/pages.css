@@ -1,0 +1,52 @@
+.workflow li + li::before { display: none; }
+.workflow ol { gap: clamp(4px, 2vw, 32px); }
+.top-actions { gap: clamp(2px, .7vw, 12px); }
+.top-actions a { text-decoration: none; padding: 0 6px; }
+.top-actions a:hover { color: var(--pine); }
+#steps button:disabled { cursor: default; }
+#loading-note { color: var(--muted); font-variant-numeric: tabular-nums; }
+.inputs :is(h3, .field-title) { display: block; margin: 0 0 12px; font-weight: 600; font-size: 1.15rem; }
+.inputs .paper-select, #open-another { width: 100%; }
+#show-weights-label, #heat-option { margin: 15px 0 6px; }
+#corrective-panel { margin-block: 14px 4px; }
+.clip-line, #shortcuts > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#motion-name { font-size: 1.15rem; font-weight: 600; overflow-wrap: anywhere; }
+#motion-time, #corrective-info, #shortcuts > div { color: var(--muted); font-variant-numeric: tabular-nums; }
+#motion-time { white-space: nowrap; }
+#review-panel, #shortcuts { border-top: 1px solid var(--line); padding: clamp(15px, 2.5dvh, 28px) 0 0; margin-top: clamp(16px, 2.8dvh, 30px); }
+#shortcuts > div { margin: 10px 0; }
+#shortcuts p { margin-top: 14px; }
+kbd { font: inherit; font-size: .92rem; color: var(--ink); padding: 1px 7px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; background: var(--card-deep); }
+#frame-metrics { margin: 0; color: var(--pine); }
+#file-message { overflow-wrap: anywhere; margin: 1rem 0; }
+.about { margin-top: auto; padding: 24px 0 20px; color: var(--muted); font-size: var(--small); line-height: 1.7; }
+.about p { margin: 0 0 3px; }
+.about a { color: var(--pine); text-underline-offset: .25em; text-decoration: none; }
+.about a:hover { text-decoration: underline; }
+#export-dialog { width: min(426px, calc(100% - 40px)); }
+#export-dialog :is(label, #export-info) { display: block; margin: 1em 0; overflow-wrap: anywhere; }
+#length-mm { width: 100px; padding: 6px 8px; margin-inline: 6px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--card); font: inherit; }
+#export-dialog .print-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 20px 0 0; }
+#export-dialog .print-actions button { margin: 0; min-height: 42px; }
+body.dragging .stage::after { content: "松开以查看 GLB"; position: absolute; z-index: 8; inset: 12px; display: grid; place-items: center; pointer-events: none; font-size: 1.45rem; color: var(--pine); border: 2px dashed var(--pine); border-radius: 12px; background: #fffefaed; }
+@media (width > 900px) {
+  .viewer-message { border: 1px solid var(--line); box-shadow: none; color: var(--muted); font-size: var(--ui); border-radius: 8px; }
+  .section-heading { min-width: 0; }
+  #asset-title { max-width: 18vw; }
+  .view-tools { flex: none; }
+  .top-inner { grid-template-columns: 1fr auto 1fr; }
+  #export-dialog .print-actions button { font-family: var(--font); }
+}
+@media (900px < width < 1150px) {
+  .top-inner { grid-template-columns: auto 1fr auto; }
+  .workflow ol { gap: 6px; }
+  .top-actions .pill-button { font-size: 13px; padding-inline: 5px; }
+  .view-tools .pill-button { padding-inline: 8px; }
+  #asset-name, #print-pose svg { display: none; }
+  .view-tools { gap: 3px; }
+}
+@media (width <= 900px) {
+  .about { display: none; }
+  .top-actions a { font-size: 13px; }
+  #shortcuts { display: none; }
+}

@@ -1,4 +1,4 @@
-import { thumbnail } from './history.js';
+import { thumbnail } from './thumbnail.js';
 import { readableClip } from './motion-library.js';
 import { rangeLabels } from './playback.js';
 
@@ -154,7 +154,7 @@ export class PoseBook {
       view.title = '回到 ' + item.name;
       const img = new Image();
       img.alt = view.title;
-      img.src = /^data:image\/(webp|png);base64,/.test(item.image) ? item.image : '/img/poodle.png';
+      img.src = /^data:image\/(webp|png);base64,/.test(item.image) ? item.image : './img/poodle.png';
       view.append(img);
       const info = document.createElement('div');
       const title = document.createElement('input');

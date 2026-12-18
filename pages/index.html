@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fffefa">
+  <meta name="description" content="在 PAWS Motion Studio 里转动贵宾犬、播放 43 个动作、查看蒙皮权重，收藏或导出喜欢的姿势。">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-IMPORT_MAP'; worker-src 'self' blob:; connect-src 'self' blob: data:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>PAWS Motion Studio · 贵宾犬动作预览</title>
+  <link rel="icon" href="./img/poodle.png">
+  <link rel="preload" href="./fonts/zcool-kuaile.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./desktop.css">
+  <link rel="stylesheet" href="./pages.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+  <script type="module" src="./pages.js"></script>
+</head>
+<body data-step="animation">
+  <!-- icons -->
+  <header class="topbar">
+    <div class="top-inner">
+      <!-- brand -->
+      <nav class="workflow" aria-label="查看模型">
+        <ol id="steps">
+          <li><button type="button" data-step="model" disabled><svg class="step-icon" aria-hidden="true"><use href="#cube"/></svg><span class="hand">模型</span></button></li>
+          <li><button type="button" data-step="rig" disabled><svg class="step-icon" aria-hidden="true"><use href="#bone"/></svg><span class="hand">骨架</span></button></li>
+          <li><button type="button" data-step="animation" aria-current="step" disabled><svg class="step-icon" aria-hidden="true"><use href="#motion"/></svg><span class="hand">动作</span></button></li>
+        </ol>
+      </nav>
+      <div class="top-actions">
+        <input id="glb-file" type="file" accept=".glb,model/gltf-binary" hidden>
+        <button id="demo" type="button" class="pill-button" hidden><svg aria-hidden="true"><use href="#paw"/></svg>贵宾犬示例</button>
+        <button id="import-glb" type="button" class="pill-button" disabled><svg aria-hidden="true"><use href="#upload"/></svg>打开 GLB</button>
+        <a class="pill-button" href="https://github.com/xinnylll/paws-motion-studio" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="workspace">
+      <div class="inspector">
+        <aside class="inputs card">
+          <section id="model-panel" aria-labelledby="model-title" hidden>
+            <img class="panel-art" src="./img/polaroid.png" alt="" width="547" height="375">
+            <h2 class="hand marker" id="model-title">模型信息</h2>
+            <dl class="measurements" id="mesh-fields"></dl>
+            <p class="step-copy">拖动模型旋转，滚轮缩放。用右上角的取景框回到默认视角。</p>
+            <button id="open-another" class="outline-button" type="button">打开另一个 GLB</button>
+            <p class="review-note">也可以把 GLB 拖到窗口中。请使用内嵌贴图的单文件模型，最大 150 MB。</p>
+          </section>
+          <section id="rig-panel" aria-labelledby="rig-title" hidden>
+            <img class="panel-art" src="./img/poodle.png" alt="" width="580" height="411">
+            <h2 class="hand marker" id="rig-title">骨架与蒙皮</h2>
+            <dl class="measurements" id="rig-fields"></dl>
+            <label for="bone-choice" class="field-title">查看关节</label>
+            <select class="paper-select" id="bone-choice"></select>
+            <label class="check-label" id="show-weights-label"><input type="checkbox" id="show-weights">显示蒙皮权重</label>
+            <p class="review-note">颜色从蓝到红，代表这根骨骼对网格的影响从弱到强。切回「动作」可继续看它在运动中的变化。</p>
+          </section>
+          <section id="animation-panel" aria-labelledby="animation-title">
+            <img class="panel-art" src="./img/sleep-ink.png" alt="" width="618" height="265">
+            <h2 id="animation-title" class="hand marker">动作预览</h2>
+            <p id="loading-note" role="status">贵宾犬 · 43 个动作</p>
+            <div id="active-clip" hidden>
+              <div class="clip-line"><strong id="motion-name"></strong><span id="motion-time"></span></div>
+              <div id="corrective-panel" hidden>
+                <label class="check-label"><input id="corrective-toggle" type="checkbox" checked>纠正形态键</label>
+                <span id="corrective-info"></span>
+              </div>
+            </div>
+            <div id="review-panel" hidden>
+              <h3>检查当前帧</h3>
+              <select class="paper-select" id="inspect-metric" aria-label="检查项目">
+                <option value="chest">肩胸挤压</option><option value="collapsed">全身挤压</option>
+                <option value="stretched">过度拉伸</option><option value="chestCrossings">肩胸疑似相交</option>
+                <option value="crossings">全身疑似相交</option>
+              </select>
+              <label class="check-label" id="heat-option"><input type="checkbox" id="show-heat">标出变形位置</label>
+              <div class="frame-readout">
+                <p id="frame-metrics" aria-live="polite" hidden></p>
+                <button class="icon-button" type="button" id="focus-problem" title="放大标记位置" aria-label="放大标记位置" hidden><svg><use href="#zoom-in"/></svg></button>
+              </div>
+              <p class="review-note" id="metric-description"></p>
+            </div>
+            <div id="shortcuts">
+              <h3>播放与选帧</h3>
+              <div><span>播放 / 暂停</span><kbd>空格</kbd></div>
+              <div><span>上一帧 / 下一帧</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+              <p class="review-note">拖到喜欢的一帧，点「存姿势」留在浏览器里，或用「导出姿势」保存网格。</p>
+            </div>
+          </section>
+          <p id="file-message" role="alert" class="job-message error" hidden></p>
+        </aside>
+        <aside class="about">
+          <p>在浏览器中查看 GLB，文件留在你的设备上。</p>
+          <a href="https://github.com/xinnylll/paws-motion-studio#运行" target="_blank" rel="noopener noreferrer">用本地版生成模型、绑骨和校正 ↗</a>
+        </aside>
+      </div>
+      <!-- preview -->
+    </div>
+  </main>
+  <!-- poses -->
+  <dialog id="export-dialog" aria-labelledby="export-heading">
+    <header class="dialog-heading">
+      <h2 class="hand" id="export-heading">导出当前姿势</h2>
+      <button type="button" class="icon-button" id="close-export" aria-label="关闭导出"><svg><use href="#x"/></svg></button>
+    </header>
+    <p id="export-info"></p>
+    <label>最长边 <input id="length-mm" type="number" value="100" min="20" max="500" required> mm</label>
+    <p class="review-note">导出这一帧的原始网格。打印前请在切片软件里检查破面和支撑。自动封孔、底座和刻字请用本地版。</p>
+    <div class="print-actions">
+      <button class="primary hand" id="print-stl" type="button">下载 STL</button>
+      <button class="outline-button" id="print-3mf" type="button">下载 3MF</button>
+    </div>
+    <p id="export-error" role="alert" class="job-message error" hidden></p>
+  </dialog>
+  <noscript>请启用 JavaScript 查看 3D 动作，或直接下载上方的 GLB 文件。</noscript>
+</body>
+</html>
