@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { STLExporter } from 'three/addons/exporters/STLExporter.js';
-import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
+import { capture, geometryFrom, meshForDownload } from './print-mesh.js';
+import { plateOptions } from './print-options.js';
 
 const $ = id => document.getElementById(id);
 const dialog = $('print-dialog');
@@ -9,51 +9,8 @@ const stage = $('print-stage');
 const status = $('print-status');
 const lengthInput = $('print-length');
 const base = $('print-base');
-let pose, direction, filename, request, solid, preview;
-
-// Sample only the model subtree. getVertexPosition applies morph and skin
-// deformations before the world transform. Convert Y-up to Z-up without mirroring.
-function capture(root) {
-  root.updateMatrixWorld(true);
-  const meshes = [];
-  let count = 0;
-  root.traverseVisible(mesh => {
-    if (!mesh.isMesh || !mesh.geometry.attributes.position) return;
-    if (mesh.isInstancedMesh) throw new Error('请先将实例转换为普通网格。');
-    meshes.push(mesh);
-    count += mesh.geometry.index?.count ?? mesh.geometry.attributes.position.count;
-  });
-  if (!count || count % 3) throw new Error('没有可打印的三角面。');
-  if (count > 750000) throw new Error('请先把模型简化至 25 万个三角面以内。');
-  const result = new Float32Array(count * 3);
-  const v = new THREE.Vector3();
-  let offset = 0;
-  for (const mesh of meshes) {
-    const { index, attributes } = mesh.geometry;
-    const reflected = mesh.matrixWorld.determinant() < 0;
-    for (let i = 0; i < (index?.count ?? attributes.position.count); i++) {
-      const j = reflected ? i + 2 - 2 * (i % 3) : i;
-      mesh.getVertexPosition(index ? index.getX(j) : j, v).applyMatrix4(mesh.matrixWorld);
-      result[offset++] = v.x;
-      result[offset++] = -v.z;
-      result[offset++] = v.y;
-    }
-  }
-  return result;
-}
-
-function geometryFrom(buffer) {
-  const [vertices, triangles] = new Uint32Array(buffer, 0, 2);
-  if (!vertices || !triangles || buffer.byteLength !== 8 + 12 * (vertices + triangles)) {
-    throw new Error('打印网格不完整，请重试。');
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(buffer, 8, vertices * 3), 3));
-  geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(buffer, 8 + vertices * 12), 1));
-  geometry.computeVertexNormals();
-  geometry.computeBoundingBox();
-  return geometry;
-}
+const nameInput = $('print-name'), dateInput = $('print-date'), apply = $('print-apply');
+let pose, direction, filename, request, solid, preview, checks, settings;
 
 function makePreview() {
   const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
@@ -86,6 +43,14 @@ function makePreview() {
   }
   new ResizeObserver(resize).observe(stage);
   controls.addEventListener('change', render);
+  let distance = 200;
+  const orient = top => {
+    camera.position.copy(top ? new THREE.Vector3(0,1,.001) : direction).setLength(distance);
+    $('print-top').textContent = top ? '回到正面' : '俯视底座';
+    controls.update();
+    render();
+  };
+  $('print-top').onclick = () => orient($('print-top').textContent === '俯视底座');
   return {
     canvas,
     show(geometry) {
@@ -94,10 +59,10 @@ function makePreview() {
       mesh.position.copy(geometry.boundingBox.getCenter(new THREE.Vector3())).applyQuaternion(mesh.quaternion).negate();
       canvas.hidden = false;
       resize();
-      const distance = geometry.boundingBox.getSize(new THREE.Vector3()).length() * 1.65 / Math.min(1, camera.aspect);
-      camera.position.copy(direction).setLength(distance);
-      controls.update();
-      render();
+      const bounds = geometry.boundingBox.getSize(new THREE.Vector3());
+      distance = Math.max(bounds.x / camera.aspect,bounds.y,bounds.z) * 2.35;
+      controls.maxDistance = Math.max(500,distance*2);
+      orient(false);
     },
   };
 }
@@ -106,103 +71,124 @@ function updateSize() {
   const valid = solid && lengthInput.validity.valid;
   $('print-stl').disabled = $('print-3mf').disabled = !valid;
   $('print-size').hidden = !solid;
+  $('print-top').hidden = !solid || settings?.base === 'none';
+  $('print-checks').hidden = !valid || !checks;
   if (!solid) return;
   const dims = solid.boundingBox.getSize(new THREE.Vector3()).toArray();
   const scale = lengthInput.valueAsNumber / Math.max(...dims);
   $('print-size').textContent = valid ? dims.map(d => (d * scale).toFixed(1)).join(' × ') + ' mm' : '请输入 20 至 500 的整数';
+  if (!valid) return;
+  if (checks) {
+    const {support, thin, overhang} = checks;
+    const margin = support * scale;
+    $('support-note').classList.toggle('error',support == null || margin <= 1);
+    $('support-note').textContent = support == null ? '接地面积过小，建议添加底座。'
+      : margin <= 0 ? '重心投影超出支撑范围，建议换姿势或加底座。'
+      : '重心投影距支撑边缘 ' + margin.toFixed(1) + ' mm' + (margin <= 1 ? '，可能不稳。' : '。');
+    $('thin-note').textContent = thin == null ? '未能估计薄处，请检查细节。'
+      : '薄处抽样约 ' + (thin * scale).toFixed(2) + ' mm。' + (settings.name || settings.date ? '另请复查凸字笔画。' : '');
+    $('slope-note').textContent = '悬垂面积约 ' + (100*overhang).toFixed(1) + '%，请检查支撑。';
+  }
   return scale;
 }
 
-function message(text, error = false) {
+function message(text, error = false, busy = false) {
   status.hidden = !text;
   status.textContent = text;
   status.classList.toggle('error', error);
+  status.classList.toggle('idle', !busy);
 }
 
 function clearMesh() {
   if (preview) preview.canvas.hidden = true;
   solid?.dispose();
-  solid = null;
+  solid = checks = settings = null;
   updateSize();
 }
 
-async function rebuild() {
+function invalidate() {
+  request?.abort();
+  request = null;
   clearMesh();
-  base.disabled = true;
+  $('plate-options').hidden = base.value === 'none';
+  apply.disabled = !pose;
+  message('点「更新预览」重新生成当前设置。');
+}
+
+async function rebuild() {
+  if (!pose || request) return;
+  clearMesh();
   const controller = request = new AbortController();
-  message('正在本机重建并检查封闭网格…');
+  apply.disabled = true;
   try {
-    const response = await fetch('/api/print?base=' + Number(base.checked), {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
-      body: pose, signal: controller.signal,
-    });
+    const plain = base.value === 'none';
+    if (!plain && !dateInput.validity.valid) throw new Error('请检查纪念日期。');
+    const options = plateOptions(base.value,plain ? '' : nameInput.value,plain ? '' : dateInput.value);
+    const headers = { 'Content-Type': 'application/octet-stream' };
+    if (options.name) headers['X-PAWS-Name'] = encodeURIComponent(options.name);
+    if (options.date) headers['X-PAWS-Date'] = options.date;
+    message('正在本机重建并检查封闭网格…',false,true);
+    // A cancelled Blender process can take a moment to exit.
+    let response;
+    for (let attempt=0; attempt<3; attempt++) {
+      if (request !== controller) return;
+      response = await fetch('/api/print?base=' + options.base, {
+        method: 'POST', headers, body: pose, signal: controller.signal,
+      });
+      if (response.status !== 409 || attempt === 2) break;
+      await new Promise(done => setTimeout(done,450));
+    }
     if (!response.ok) throw new Error((await response.json()).error);
     const buffer = await response.arrayBuffer();
     if (request !== controller) return;
     preview ??= makePreview();
+    checks = JSON.parse(response.headers.get('X-PAWS-Check') || 'null');
+    settings = options;
     solid = geometryFrom(buffer);
     preview.show(solid);
     message('');
     updateSize();
   } catch (error) {
-    if (request === controller) message(error.message || '生成失败，请重试。', true);
+    if (request === controller) {
+      clearMesh();
+      message(error.message || '生成失败，请重试。', true);
+    }
   } finally {
-    if (request === controller) base.disabled = false;
+    if (request === controller) {
+      request = null;
+      apply.disabled = Boolean(solid);
+    }
   }
 }
 
 export function openPrint(viewer, label) {
   const time = viewer.action?.time;
-  $('pose-name').textContent = label + (time == null ? ' · 静态模型' : ' · ' + time.toFixed(3) + ' 秒');
+  $('pose-name').textContent = label + (time == null ? ' · 静态模型' : ' · ' + time.toFixed(3) + ' 秒')
+    + (viewer.mode !== 'single' ? ' · 优化后' : viewer.correctiveCount && !viewer.correctives ? ' · 形态键已关' : '');
   filename = 'PAWS-' + (viewer.action?.getClip().name || 'model').replace(/[^a-zA-Z0-9_-]/g, '_')
     + (time == null ? '' : '-' + Math.round(time * 1000) + 'ms');
+  nameInput.value = dateInput.value = '';
+  $('plate-options').hidden = base.value === 'none';
   dialog.showModal();
   try {
-    pose = capture(viewer.root);
-    direction = viewer.camera.position.clone().sub(viewer.controls.target);
+    const view = viewer.camera.position.clone().sub(viewer.controls.target);
+    pose = capture(viewer.root, Math.atan2(view.x,view.z));
+    direction = new THREE.Vector3(0,.72,1);
     void rebuild();
   } catch (error) {
-    base.disabled = true;
+    apply.disabled = true;
     message(error.message, true);
   }
-}
-
-function threeMF(geometry, scale) {
-  const xyz = geometry.attributes.position.array;
-  const idx = geometry.index.array;
-  const xml = ['<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices>'];
-  for (let i = 0; i < xyz.length; i += 3) {
-    xml.push(`<vertex x="${(xyz[i]*scale).toFixed(7)}" y="${(xyz[i+1]*scale).toFixed(7)}" z="${(xyz[i+2]*scale).toFixed(7)}"/>`);
-  }
-  xml.push('</vertices><triangles>');
-  for (let i = 0; i < idx.length; i += 3) {
-    xml.push(`<triangle v1="${idx[i]}" v2="${idx[i+1]}" v3="${idx[i+2]}"/>`);
-  }
-  xml.push('</triangles></mesh></object></resources><build><item objectid="1"/></build></model>');
-  return zipSync({
-    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>'),
-    '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="r1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
-    '3D/3dmodel.model': strToU8(xml.join('')),
-  }, { level: 4 });
 }
 
 function download(format) {
   const scale = updateSize();
   if (!solid || !scale) return;
-  let data;
-  if (format === 'stl') {
-    const mesh = new THREE.Mesh(solid);
-    mesh.scale.setScalar(scale);
-    mesh.updateMatrixWorld();
-    data = new STLExporter().parse(mesh, { binary: true });
-    mesh.material.dispose();
-  } else {
-    data = threeMF(solid, scale);
-  }
+  const data = meshForDownload(solid, scale, format);
   const url = URL.createObjectURL(new Blob([data], { type: 'model/' + format }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = filename + (base.checked ? '-base' : '') + '-' + lengthInput.valueAsNumber + 'mm.' + format;
+  link.download = filename + (settings.base === 'none' ? '' : '-' + settings.base) + '-' + lengthInput.valueAsNumber + 'mm.' + format;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
@@ -213,7 +199,14 @@ dialog.addEventListener('close', () => {
   request = pose = null;
   clearMesh();
 });
-base.addEventListener('change', rebuild);
+base.addEventListener('change', () => { invalidate(); void rebuild(); });
+for (const input of [dateInput,nameInput]) {
+  input.addEventListener('input', invalidate);
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing && !apply.disabled) void rebuild();
+  });
+}
+apply.addEventListener('click', rebuild);
 lengthInput.addEventListener('input', updateSize);
 $('print-stl').addEventListener('click', () => download('stl'));
 $('print-3mf').addEventListener('click', () => download('3mf'));

@@ -3,14 +3,15 @@ import multer from 'multer';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectGlb } from './scripts/glb.mjs';
-import { improvesMotion } from './scripts/quality.mjs';
+import { plateOptions } from './public/print-options.js';
+import { chooseExport, improvesMotion } from './scripts/quality.mjs';
 import { loadKey, saveKey } from './scripts/tripo-key.mjs';
 import { requestReview, reviewModel, ReviewError, validateMoves } from './scripts/review.mjs';
 
@@ -103,7 +104,11 @@ function present(job) {
     id: job.id, kind: job.kind, clipCount: job.clipCount, triangles: job.triangles,
     stage: interruptedReview ? 'rig_ready' : restart ? 'failed' : job.stage, progress: job.progress,
     joints: job.joints, weights: job.weights, draftWeights: job.draftWeights, review: job.review, approvedDraft: job.approvedDraft,
-    correctives: job.correctives,
+    correctives: job.correctives, audit: job.audit, substage: job.substage,
+    parentId: job.parentId, name: job.name, method: job.method, canReplay: canReplay(job),
+    favorite: Boolean(job.favorite),
+    referenceUrl: job.audit?.accepted && !reviewed && existsSync(join(folder,'reference.glb'))
+      ? `/api/jobs/${job.id}/reference.glb` : null,
     skinReviewed: Boolean(job.skinReviewed),
     reviewRound: job.reviewRound, reviewLimit: job.reviewLimit, passes: job.passes,
     refinedUrl: job.revision ? `/api/jobs/${job.id}/${job.revision}.glb` : null,
@@ -233,17 +238,19 @@ async function runBlender(job, phase, source, output, stem = 'rigged') {
   const folder = jobFolder(job.id);
   const temporary = join(folder, 'export.glb');
   const temporaryBlend = join(folder, 'export.blend');
-  const log = createWriteStream(join(folder, `${phase}.log`));
+  const reference = phase === 'animate' && stem === 'reference';
+  const log = createWriteStream(join(folder, reference ? 'reference.log' : `${phase}.log`));
   const blenderProfile = join(data, 'blender-profile');
   await mkdir(blenderProfile, { recursive: true });
   await Promise.all([rm(temporary, { force: true }), rm(temporaryBlend, { force: true })]);
   const { TRIPO_API_KEY, OPENAI_API_KEY, PAWS_168HOURS_KEY, ...environment } = process.env;
   const binding = phase === 'rig' || phase === 'refine';
   const child = spawn(blender, [
-    '--background', '--factory-startup', '--python-exit-code', '1',
+    '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
     '--python', join(root, 'scripts', 'rig.py'), '--', '--stage', phase, addon, library, source, temporary,
     ...(binding ? [temporaryBlend, stem] : []),
     ...(phase === 'refine' ? [join(folder, stem + '-moves.json')] : []),
+    ...(phase === 'animate' ? [reference && !job.referenceEnhanced ? 'reference' : 'surface', temporaryBlend] : []),
   ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...environment, BLENDER_USER_RESOURCES: blenderProfile, PYTHONUTF8: '1' } });
   let progressWrites = Promise.resolve();
   let expectedClips;
@@ -251,12 +258,16 @@ async function runBlender(job, phase, source, output, stem = 'rigged') {
   lines.on('line', (line) => {
     log.write(line + '\n');
     const match = /^PAWS_PROGRESS (rigging|refining|animating) (\d+)$/.exec(line);
-    if (match && match[1] === job.stage) progressWrites = progressWrites.then(() => saveJob(job, { progress: Number(match[2]) }));
+    if (match && match[1] === job.stage) {
+      const raw = Number(match[2]);
+      const progress = phase !== 'animate' ? raw : Math.round(reference ? raw*.22 : 22 + raw*.42);
+      if (progress !== job.progress) progressWrites = progressWrites.then(() => saveJob(job, { progress }));
+    }
     const result = /^PAWS_RESULT (\{.*\})$/.exec(line);
     if (result) expectedClips = JSON.parse(result[1]).clips;
   });
   child.stderr.on('data', (line) => log.write(line));
-  const timer = setTimeout(() => child.kill(), 12 * 60 * 1000);
+  const timer = setTimeout(() => child.kill(), (phase === 'animate' ? 25 : 12) * 60 * 1000);
   try {
     const code = await new Promise((done, reject) => {
       child.once('error', reject);
@@ -276,8 +287,8 @@ async function runBlender(job, phase, source, output, stem = 'rigged') {
           !clip.channels.some(channel => channel.target.path === 'weights'))) {
         throw new Error('Corrective animation missing');
       }
-      await rename(path, join(folder, 'animated.correctives.json'));
-      job.correctives = report;
+      await rename(path, join(folder, stem + '.correctives.json'));
+      await rename(temporaryBlend, join(folder, stem + '.blend'));
     }
     if (binding) await rename(temporaryBlend, join(folder, stem + '.blend'));
     await rename(temporary, output);
@@ -297,6 +308,101 @@ async function readRig(folder, stem) {
   return JSON.parse(await readFile(join(folder, stem + '.json'), 'utf8'));
 }
 
+// A replay is only valid on the very same pre-review binding. Never pass
+// landmarks from a different dog, or even an earlier topology, to this path.
+function canReplay(job) {
+  const step = job.passes?.[0], edits = job.review?.edits;
+  return Boolean(job.stage === 'complete' && !job.approvedDraft && job.passes?.length === 1 &&
+    step?.accepted && !job.review?.moves?.length && Array.isArray(edits) && edits.length &&
+    Math.abs(step.before - job.draftWeights?.deformation?.loss) < 1e-9 &&
+    edits.every(e => job.joints?.includes(e.source) && job.joints.includes(e.target) &&
+      Array.isArray(e.center) && e.center.length === 3 && e.center.every(Number.isFinite) &&
+      Number.isFinite(e.fraction) && e.fraction > 0 && e.fraction <= .55 &&
+      Number.isFinite(e.radius) && e.radius >= .05 && e.radius <= .2));
+}
+
+async function polish(job, edits = []) {
+  const folder = jobFolder(job.id);
+  const revision = 'polished-' + randomUUID();
+  const plan = { moves:[], edits, polish:!edits.length };
+  await writeFile(join(folder, revision + '-moves.json'), JSON.stringify(plan));
+  await runBlender(job, 'refine', join(folder, 'rigged.blend'), join(folder, revision + '.glb'), revision);
+  const { weights } = await readRig(folder, revision);
+  const before = job.draftWeights.deformation, after = weights.deformation;
+  const ok = improvesMotion(before, after);
+  const method = edits.length ? 'replay' : 'local';
+  const summary = ok ? (edits.length ? '已在原网格上重新筛选上次 AI 的权重建议。' : '已根据动作中的局部挤压重新分配蒙皮权重。')
+    : '局部复测没有改善，保留原权重。';
+  await saveJob(job, {method, weights:ok ? weights : job.draftWeights, revision:ok ? revision : null,
+    review:{...plan, summary}, referenceStem:'rigged'});
+}
+
+async function auditExport(job) {
+  const folder = jobFolder(job.id);
+  const report = join(folder,'motion-audit.json');
+  const { TRIPO_API_KEY, OPENAI_API_KEY, PAWS_168HOURS_KEY, ...env } = process.env;
+  const proc = spawn(process.execPath, [join(root,'scripts','audit-motion.mjs'),
+    join(folder,'reference.glb'), join(folder,'candidate.glb'), report],
+    {windowsHide:true, timeout:30*60*1000, stdio:['ignore','pipe','pipe'], env});
+  const log = createWriteStream(join(folder,'audit.log'));
+  let written = Promise.resolve();
+  createInterface({input:proc.stdout}).on('line', line => {
+    log.write(line + '\n');
+    const match = /^PAWS_AUDIT (\d+)$/.exec(line);
+    if (match) {
+      const progress = 62 + Math.round(Number(match[1])*.37);
+      if (progress > job.progress) written = written.then(() => saveJob(job,{progress}));
+    }
+  });
+  proc.stderr.on('data',chunk => log.write(chunk));
+  try {
+    const code = await new Promise((done, reject) => {
+      proc.once('error',reject);
+      proc.once('close',done);
+    });
+    await written;
+    if (code !== 0) throw new RequestError('导出的动画未能完成逐帧复测。已保留原模型，可以重试。',422);
+    const result = JSON.parse(await readFile(report,'utf8'));
+    return {...result, ...chooseExport(result.before,result.after)};
+  } finally {
+    log.end();
+  }
+}
+
+async function animate(job) {
+  const folder = jobFolder(job.id);
+  const stem = job.approvedDraft ? 'rigged' : job.revision || 'rigged';
+  // Explicit manual edits are the baseline for later automatic work.
+  const reference = job.approvedDraft ? 'rigged' : job.referenceStem || (job.review?.moves?.length ? stem : 'rigged');
+  await saveJob(job, {substage:'reference', progress:1});
+  if (!job.reuseAnimation) {
+    await runBlender(job,'animate',join(folder,reference+'.blend'),join(folder,'reference.glb'),'reference');
+  }
+  await saveJob(job, {substage:'surface',progress:22});
+  const clipCount = await runBlender(job,'animate',join(folder,stem+'.blend'),join(folder,'candidate.glb'),'candidate');
+  await saveJob(job, {substage:'audit',progress:62});
+  const audit = await auditExport(job);
+  const winner = audit.accepted ? 'candidate' : 'reference';
+  const correctives = JSON.parse(await readFile(join(folder,winner+'.correctives.json'),'utf8'));
+  // The job is not downloadable until all files for the winning version exist.
+  for (const ext of ['.glb','.correctives.json','.blend']) {
+    const src = join(folder,winner+ext);
+    if (ext === '.blend' && !existsSync(src)) continue;
+    if (winner === 'candidate') await rename(src,join(folder,'animated'+ext));
+    else await copyFile(src,join(folder,'animated'+ext));
+  }
+  // Keep rig preview, future copies, and download on the same winning skin.
+  let selection = {};
+  if (!audit.accepted && reference !== stem) {
+    const {weights} = await readRig(folder,reference);
+    selection = {approvedDraft:reference === 'rigged', weights,
+      revision:reference === 'rigged' ? null : reference,
+      method:job.referenceMethod || 'reference', passes:[],
+      review:{moves:[], summary:'新版本未通过动画复测，已保留原蒙皮。'}};
+  }
+  await saveJob(job, {stage:'complete', progress:100, substage:null, clipCount, audit, correctives, ...selection});
+}
+
 async function refine(job, manual) {
   const folder = jobFolder(job.id);
   let stem = job.revision || 'rigged';
@@ -311,7 +417,8 @@ async function refine(job, manual) {
   const ready = { stage: 'rig_ready', progress: 100, reviewRound: null };
   if (manual) {
     const { revision, data } = await render(manual);
-    return saveJob(job, { ...ready, revision, weights: data.weights, review: manual, passes: [] });
+    return saveJob(job, { ...ready, revision, weights: data.weights, review: manual, passes: [],
+      referenceStem:revision, referenceEnhanced:false, method:'manual', reuseAnimation:false });
   }
   // Re-score older rigs before comparing. Never compare a 6-clip loss to the full library.
   if (snapshot.weights.deformation?.version !== 2 || !existsSync(join(folder, 'geometry.json'))) {
@@ -320,6 +427,9 @@ async function refine(job, manual) {
     snapshot = prepared.data;
   }
   const passes = [];
+  // A new AI pass must beat the most recently confirmed local or manual
+  // solution with the same surface correction, not just the original draft.
+  const referenceStem = stem, referenceMethod = job.method || 'reference';
   const limit = job.reviewLimit || 1;
   for (let attempt = 1; attempt <= limit; attempt++) {
     await saveJob(job, { reviewRound: attempt, progress: 10, passes });
@@ -354,7 +464,8 @@ async function refine(job, manual) {
     stem = result.revision;
     snapshot = result.data;
     // Checkpoint each improvement so timeouts in later rounds keep the best rig.
-    await saveJob(job, { revision: stem, weights: snapshot.weights, review: plan, passes });
+    await saveJob(job, { revision: stem, weights: snapshot.weights, review: plan, passes, method:'ai',
+      referenceStem, referenceMethod, referenceEnhanced:true });
     if ((before.loss - after.loss) / before.loss < .001) break;
   }
   if (!passes.some(p => p.accepted) && stem.startsWith('prepared-')) {
@@ -401,13 +512,14 @@ async function run(job, phase, files, key, manual) {
     } else if (phase === 'rig') {
       await runBlender(job, 'rig', source, join(folder, 'rigged.glb'));
       const { bones, weights } = await readRig(folder, 'rigged');
-      await saveJob(job, { stage: 'rig_ready', progress: 100, joints: Object.keys(bones), weights, draftWeights: weights });
+      await saveJob(job, {progress:92, joints:Object.keys(bones), weights, draftWeights:weights});
+      await polish(job);
+      await saveJob(job, {stage:'rig_ready',progress:100});
     } else if (phase === 'refine') {
       await refine(job, manual);
     } else {
-      const stem = job.approvedDraft ? 'rigged' : job.revision || 'rigged';
-      const clipCount = await runBlender(job, 'animate', join(folder, stem + '.blend'), join(folder, 'animated.glb'));
-      await saveJob(job, { stage: 'complete', progress: 100, clipCount });
+      if (job.substage === 'polish') await polish(job,job.replayEdits);
+      await animate(job);
     }
   } catch (error) {
     if (phase === 'refine') {
@@ -449,6 +561,44 @@ async function createJob(kind, files = []) {
   return present(job);
 }
 
+async function optimizeCopy(parent, replay) {
+  checkAvailable();
+  if (parent.stage !== 'complete' || !readyToRig() || !parent.joints?.length || !parent.correctives) {
+    throw new RequestError('这份旧工程缺少可复测的动作或骨架，请从原模型重新绑骨。',409);
+  }
+  if (replay && !canReplay(parent)) throw new RequestError('没有与该网格匹配的单轮权重建议。',409);
+  const source = jobFolder(parent.id);
+  const stem = replay || parent.approvedDraft ? 'rigged' : parent.revision || 'rigged';
+  const id = randomUUID(), folder = jobFolder(id);
+  activeJob = id;
+  try {
+    const {bones,weights} = await readRig(source,stem);
+    if (weights.deformation?.version !== 2) throw new RequestError('这份旧工程需要从原模型重新绑骨。',409);
+    await mkdir(folder);
+    for (const file of ['source.glb','geometry.json']) await copyFile(join(source,file),join(folder,file));
+    for (const ext of ['.blend','.glb','.json','-poses.json']) {
+      await copyFile(join(source,stem+ext), join(folder,'rigged'+ext));
+    }
+    if (!replay) {
+      for (const ext of ['.glb','.correctives.json','.blend']) {
+        const file = join(source,'animated'+ext);
+        if (ext !== '.blend' || existsSync(file)) await copyFile(file, join(folder,'reference'+ext));
+      }
+    }
+    const job = {id, parentId:parent.id, kind:parent.kind, triangles:parent.triangles, joints:Object.keys(bones),
+      name:(parent.name || (parent.kind === 'demo' ? '示例犬' : '模型')).slice(0,32) + (replay ? ' · 建议复筛' : ' · 本地精修'),
+      stage:'animating', substage:'polish', progress:0, modelApproved:true, rigApproved:true,
+      draftWeights:weights, weights, reuseAnimation:!replay, replayEdits:replay ? parent.review.edits : []};
+    await saveJob(job,{});
+    launch(job,'animate');
+    return present(job);
+  } catch (error) {
+    activeJob = null;
+    if (error.code === 'ENOENT') throw new RequestError('以前的工程文件不完整，请从原始模型重新绑骨。',409);
+    throw error;
+  }
+}
+
 const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -463,8 +613,14 @@ app.use(express.json({ limit: '4kb' }));
 
 let printing = false;
 app.post('/api/print', express.raw({ type: 'application/octet-stream', limit: '9mb' }), async (req, res) => {
-  if (!Buffer.isBuffer(req.body) || req.body.length < 144 || req.body.length % 36 || !['0', '1'].includes(req.query.base)) {
+  if (!Buffer.isBuffer(req.body) || req.body.length < 144 || req.body.length % 36) {
     throw new RequestError('请重新选择要打印的姿势。');
+  }
+  let options;
+  try {
+    options = plateOptions(req.query.base, decodeURIComponent(req.get('X-PAWS-Name') || ''), req.get('X-PAWS-Date'));
+  } catch (error) {
+    throw new RequestError(error instanceof URIError ? '请检查名字。' : error.message);
   }
   if (!existsSync(blender)) throw new RequestError('未找到本机 Blender，请检查安装位置。');
   if (printing) throw new RequestError('正在处理另一份打印模型，请稍后重试。', 409);
@@ -474,12 +630,14 @@ app.post('/api/print', express.raw({ type: 'application/octet-stream', limit: '9
     folder = await mkdtemp(join(data, 'print-'));
     const input = join(folder, 'pose.bin');
     const output = join(folder, 'solid.bin');
+    const config = join(folder, 'plate.json');
+    await writeFile(config, JSON.stringify(options));
     await writeFile(input, req.body);
     if (res.destroyed) return;
     const { TRIPO_API_KEY, OPENAI_API_KEY, PAWS_168HOURS_KEY, ...environment } = process.env;
     const child = spawn(blender, [
       '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
-      '--python', join(root, 'scripts', 'print_pose.py'), '--', input, output, req.query.base,
+      '--python', join(root, 'scripts', 'print_pose.py'), '--', input, output, config,
     ], {
       windowsHide: true, timeout: 120000, stdio: ['ignore', 'pipe', 'ignore'],
       env: { ...environment, BLENDER_USER_RESOURCES: join(folder, 'profile'), PYTHONUTF8: '1' },
@@ -495,9 +653,12 @@ app.post('/api/print', express.raw({ type: 'application/octet-stream', limit: '9
     res.off('close', cancel);
     if (res.destroyed) return;
     if (code !== 0) {
+      if (log.includes('PRINT_ERROR lettering')) throw new RequestError('底座文字生成失败，请换个名字或清空文字后重试。');
       if (log.includes('PRINT_ERROR separate')) throw new RequestError('检测到分离的网格，请换一个姿势或检查模型部件是否相连。');
       throw new RequestError('这次未能生成封闭实体，请换一帧或检查原始网格。');
     }
+    const diagnostics = JSON.parse(await readFile(join(folder, 'checks.json'),'utf8'));
+    res.set('X-PAWS-Check', JSON.stringify(diagnostics));
     res.type('application/octet-stream').send(await readFile(output));
   } finally {
     printing = false;
@@ -572,12 +733,33 @@ app.get('/api/jobs', async (_req, res) => {
     const job = await loadJob(id).catch(() => null);
     if (!job || job.id !== id) continue;
     const state = present(job);
-    rows.push({ id, kind: job.kind, stage: state.stage, triangles: job.triangles,
+    rows.push({ id, kind: job.kind, stage: state.stage, triangles: job.triangles, name:job.name,
+      method:job.method, parentId:job.parentId, favorite:Boolean(job.favorite), clipCount:job.clipCount,
+      reviewed:Boolean(state.reviewedUrl), audited:Boolean(job.audit?.accepted),
       updated: statSync(join(jobFolder(id), 'job.json')).mtimeMs });
   }
-  res.json(rows.sort((a, b) => b.updated - a.updated));
+  res.json(rows.sort((a, b) => Number(b.favorite) - Number(a.favorite) || b.updated - a.updated));
 });
 app.get('/api/jobs/:id', async (req, res) => res.json(present(await loadJob(req.params.id))));
+app.post('/api/jobs/:id/profile', async (req, res) => {
+  const {name,favorite} = req.body || {};
+  const patch = {};
+  if (name !== undefined) {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 40 || /[\x00-\x1f\x7f]/.test(name)) {
+      throw new RequestError('请使用 1 到 40 个字符的名称。');
+    }
+    patch.name = name.trim();
+  }
+  if (typeof favorite === 'boolean') patch.favorite = favorite;
+  if (!Object.keys(patch).length) throw new RequestError('请选择需要修改的项目。');
+  checkAvailable();
+  activeJob = req.params.id;
+  try {
+    const job = await loadJob(req.params.id);
+    await saveJob(job,patch);
+    res.json({name:job.name, favorite:Boolean(job.favorite)});
+  } finally { activeJob = null; }
+});
 const approvals = {
   'approve-model': { from: 'model_ready', to: 'model_approved', flag: 'modelApproved' },
   'approve-rig': { from: 'rig_ready', to: 'rig_approved', flag: 'rigApproved' },
@@ -588,6 +770,9 @@ app.post('/api/jobs/:id/:action', async (req, res) => {
   checkAvailable();
   const current = present(job);
   const action = req.params.action;
+  if (action === 'optimize') {
+    return res.status(202).json(await optimizeCopy(job,req.body?.replay === true));
+  }
   if (action === 'copy' && current.sourceUrl && !runningStages.has(current.stage)) {
     const source = await readFile(join(jobFolder(job.id), 'source.glb'));
     return res.status(202).json(await createJob('import', [{ buffer: source }]));
@@ -599,7 +784,10 @@ app.post('/api/jobs/:id/:action', async (req, res) => {
   if (approval) {
     if (current.stage !== approval.from) throw new RequestError('这一步还没有可确认的结果。', 409);
     stage = approval.to;
-    if (approval.flag === 'rigApproved') job.approvedDraft = action === 'approve-draft';
+    if (approval.flag === 'rigApproved') {
+      job.approvedDraft = action === 'approve-draft';
+      if (job.approvedDraft) job.referenceEnhanced = false;
+    }
   } else if (['refine', 'adjust'].includes(action) && current.stage === 'rig_ready' && current.riggedUrl) {
     if (!job.joints) throw new RequestError('旧版工程缺少关节数据，请重新导入原始 GLB 并绑骨。', 409);
     if (action === 'adjust') {
@@ -645,8 +833,9 @@ app.get('/api/jobs/:id/:asset', async (req, res) => {
   const job = await loadJob(req.params.id);
   const asset = req.params.asset;
   const draft = asset === 'animated.glb' && job.stage === 'complete';
+  const reference = asset === 'reference.glb' && job.stage === 'complete' && job.audit?.accepted;
   const adjusted = job.revision && asset === job.revision + '.glb';
-  if (!draft && !adjusted && !['source.glb', 'reviewed.glb', 'rigged.glb'].includes(asset)) throw new RequestError('找不到模型文件。', 404);
+  if (!draft && !adjusted && !reference && !['source.glb', 'reviewed.glb', 'rigged.glb'].includes(asset)) throw new RequestError('找不到模型文件。', 404);
   res.type('model/gltf-binary');
   if (req.query.download === '1') res.attachment(`paws-${asset}`).type('model/gltf-binary');
   res.sendFile(join(jobFolder(job.id), asset), { dotfiles: 'allow' });

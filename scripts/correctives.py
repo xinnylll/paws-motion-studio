@@ -4,6 +4,8 @@ import numpy as np
 
 from skin import ramp
 from skin_review import skin_positions, strain, face_area
+from pose_surface import Surface
+from motion_fit import fit_motion
 
 
 def rotations(matrices, names):
@@ -27,12 +29,12 @@ def centers(features, maximum):
     return result
 
 
-def activations(features, anchors):
+def activations(features, anchors, power=2):
     # Inverse-distance interpolation with a neutral anchor at the rest pose.
     dist = ((features[:, None] - anchors) ** 2).sum(2)
     neutral = (features ** 2).sum(1)
-    scores = 1 / (.15 + dist) ** 2
-    result = scores / (scores.sum(1) + 1 / (.15 + neutral) ** 2)[:, None]
+    scores = 1 / (.15 + dist) ** power
+    result = scores / (scores.sum(1) + 1 / (.15 + neutral) ** power)[:, None]
     return result * ramp(0, 1, neutral)[:, None]
 
 
@@ -131,7 +133,7 @@ def align_floor(addon, rig, actions, ranges, points, weights, matrices, factors,
             curve.update()
 
 
-def build(addon, rig, mesh, actions, ground_contact):
+def build(addon, rig, mesh, actions, ground_contact, enhanced=True, progress=None):
     height = float(rig['qar_height'])
     transform = np.array(rig.matrix_world.inverted() @ mesh.matrix_world)
     coords = np.array([tuple(v.co) for v in mesh.data.vertices])
@@ -148,13 +150,26 @@ def build(addon, rig, mesh, actions, ground_contact):
     _, weld = np.unique(points.round(6), axis=0, return_inverse=True)
     matrices, ranges = action_matrices(addon, rig, names, actions, height)
     features = rotations(matrices, names)
-    anchors = centers(features, min(16, max(4, 600000 // len(points))))
+    limit = min(48, max(6, 800000 // len(points))) if enhanced else min(16, max(4, 600000 // len(points)))
+    anchors = centers(features, limit)
     if not anchors:
         return {'count': 0}
-    factors = activations(features, features[anchors])
-    deltas = np.array([correction(points, weights, matrices[i], edges, rest, weld.ravel()) for i in anchors])
     mesh.data.calc_loop_triangles()
     triangles = np.array([tuple(t.vertices) for t in mesh.data.loop_triangles], dtype=int)
+    factors = activations(features, features[anchors], 3.5 if enhanced else 2)
+    surface = Surface(points, weights, triangles) if enhanced else None
+    deltas = []
+    for k, idx in enumerate(anchors):
+        deltas.append(surface.correction(matrices[idx]) if enhanced else
+                      correction(points, weights, matrices[idx], edges, rest, weld.ravel()))
+        if progress and (k + 1) % 4 == 0:
+            progress('animating', 77 + int((6 if enhanced else 12) * (k + 1) / len(anchors)))
+    deltas = np.asarray(deltas)
+    if enhanced:
+        budget = max(0, min(16, 1050000 // len(points) - len(anchors)))
+        extra, factors, deltas = surface.refine_keys(matrices, features, factors, deltas, budget)
+        anchors.extend(extra)
+        deltas = fit_motion(surface, matrices, factors, deltas, ranges, progress)
     area = face_area(points[None], triangles)[0]
     # Check all clips and taper the whole clip to avoid abrupt changes between poses.
     report = {}
@@ -197,4 +212,5 @@ def build(addon, rig, mesh, actions, ground_contact):
         block.value = 0.
         blocks.append(block)
     bake_curves(addon, mesh.data.shape_keys, ranges, factors, blocks)
-    return {'count': len(blocks), 'frames': len(features), 'clips': report}
+    return {'count': len(blocks), 'frames': len(features), 'clips': report,
+            'method': 'surface' if enhanced else 'reference'}

@@ -219,7 +219,7 @@ def main(weight_editor=None):
     settings = context.scene.qar_settings
     settings.library_path = library
     settings.max_influences = 4
-    edits = []
+    edits, polish = [], False
     if stage in ('animate', 'refine'):
         rig, mesh = settings.rig, settings.bound
         if not addon.has_binding(context):
@@ -227,6 +227,7 @@ def main(weight_editor=None):
         if stage == 'refine':
             plan = json.loads(Path(options[2]).read_text(encoding='utf8'))
             edits = plan.get('edits', [])
+            polish = plan.get('polish', False)
             if plan['moves']:
                 rig, mesh = adjust_binding(context, addon, settings, plan['moves'])
     else:
@@ -245,7 +246,7 @@ def main(weight_editor=None):
         progress('rigging' if stage == 'rig' else 'refining', 85)
         folder = Path(output).parent
         deformation = evaluate(addon, context, rig, mesh, library, folder, options[1], edits,
-                               auto=stage == 'rig' or bool(edits))
+                               auto=stage == 'rig' or bool(edits), polish=polish)
         snapshot(rig, mesh, folder, options[1], addon.core, deformation)
         export_glb(context, [rig, mesh], output)
         save_blend(options[0])
@@ -255,9 +256,10 @@ def main(weight_editor=None):
         repaint(addon.core, rig, mesh, settings.max_influences)
     actions = retarget(addon, context, settings, rig, mesh, library)
     progress('animating', 77)
-    report = build_correctives(addon, rig, mesh, actions, settings.ground_contact)
+    report = build_correctives(addon, rig, mesh, actions, settings.ground_contact,
+                               enhanced=not options or options[0] != 'reference', progress=progress)
     Path(output).with_suffix('.correctives.json').write_text(json.dumps(report), encoding='utf8')
-    progress('animating', 82)
+    progress('animating', 90)
     export_glb(context, [rig, mesh], output, animated=True)
     if len(options) > 1:
         walk = next((action for action in actions if action['qar_clip'] == 'Walk_F_IP'), actions[0])

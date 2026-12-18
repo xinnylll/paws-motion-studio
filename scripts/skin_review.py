@@ -6,6 +6,7 @@ import bpy
 import numpy as np
 
 from skin import ramp
+from skin_guard import screen_weights
 from fit_joints import displaced, fit_skin, move_pivots, pivot_offsets, pose_subset
 
 
@@ -207,7 +208,7 @@ def intersections(pose, triangles, welded):
     return sum(1 for i, j in tree.overlap(tree) if i < j and not np.isin(corners[i], corners[j]).any())
 
 
-def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False):
+def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False, polish=False):
     height = rig['qar_height']
     transform = rig.matrix_world.inverted() @ mesh.matrix_world
     points = np.array([tuple(transform @ v.co) for v in mesh.data.vertices]) / height
@@ -237,7 +238,8 @@ def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False
     initial = best['loss']
     original = weights.copy()
     rounds, applied = [], []
-    for step in range(3 if auto else 0):
+    # A reviewed region must not trigger unrelated full-body edits afterwards.
+    for step in range(1 if edits or polish else (3 if auto else 0)):
         requested = bool(edits) and step == 0
         plan = edits if requested else list(local_targets(zones(best)))
         # Fit on difficult poses, validate against every sampled action before committing.
@@ -248,15 +250,30 @@ def evaluate(addon, context, rig, mesh, library, folder, stem, edits, auto=False
         candidate = weights.copy()
         transfers = apply_edits(points, candidate, sample, poses, edges, rest,
                                 strain(poses, edges, rest), names, plan)
+        guard = None
+        if (requested or polish) and transfers:
+            candidate, guard = screen_weights(points, weights, candidate, matrices,
+                                               triangles, labels, skin_positions)
         result = inspect(candidate) if transfers else best
         accepted = improves(best, result)
         rounds.append({'source': 'api' if requested else 'local', 'accepted': accepted,
                        'loss': result['loss'], 'transfers': len(transfers)})
+        if guard:
+            rounds[-1]['guard'] = guard
         if not accepted:
             if requested:
                 continue
             break
         gain = (best['loss'] - result['loss']) / max(best['loss'], 1e-9)
+        if guard:
+            for edit in transfers:
+                source = names.index(edit['source'])
+                target = names.index(edit['target'])
+                nearby = np.linalg.norm(points - edit['center'], axis=1) < edit['radius']
+                edit['vertices'] = int(np.count_nonzero(nearby &
+                    (candidate[:, source] < weights[:, source] - 1e-8) &
+                    (candidate[:, target] > weights[:, target] + 1e-8)))
+            transfers = [edit for edit in transfers if edit['vertices']]
         weights, best = candidate, result
         applied.extend(transfers)
         if gain < .0005:
