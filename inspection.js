@@ -120,4 +120,3 @@ export class Inspection {
     this.dots.material.dispose();
   }
 }
-

@@ -198,4 +198,3 @@ export class MeshCheck {
     return result;
   }
 }
-
